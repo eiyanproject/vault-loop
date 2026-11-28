@@ -220,7 +220,7 @@
               "fieldOptions": {
                 "values": [
                   {
-                    "option": "Scan Inbox"
+                    "option": "Scan for ready notes"
                   },
                   {
                     "option": "Process one note"
@@ -233,7 +233,7 @@
             },
             {
               "fieldLabel": "Note path or job id",
-              "placeholder": "Inbox/my-note.md  or  42"
+              "placeholder": "Improvements/my-note.md  or  42"
             }
           ]
         },
@@ -259,7 +259,7 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "const f = $input.first().json;\nconst action = f['Action'];\nconst arg = String(f['Note path or job id'] || '').trim();\nif (action === 'Retry a failed job') {\n  if (!/^\\d+$/.test(arg)) throw new Error('Retry needs a job id (a number), got: ' + arg);\n  return [{ json: { retry_id: Number(arg) } }];\n}\nif (action === 'Process one note') {\n  if (!arg.endsWith('.md')) throw new Error('Process one note needs a vault path ending in .md, got: ' + arg);\n  return [{ json: { kind: 'triage', source: 'run-now', ref: arg.replace(/^\\/+/, ''), detail: 'Run now' } }];\n}\nreturn [{ json: { kind: 'scan-inbox', source: 'run-now', ref: 'Inbox', detail: 'Run now' } }];\n"
+        "jsCode": "const f = $input.first().json;\nconst action = f['Action'];\nconst arg = String(f['Note path or job id'] || '').trim();\nif (action === 'Retry a failed job') {\n  if (!/^\\d+$/.test(arg)) throw new Error('Retry needs a job id (a number), got: ' + arg);\n  return [{ json: { retry_id: Number(arg) } }];\n}\nif (action === 'Process one note') {\n  if (!arg.endsWith('.md')) throw new Error('Process one note needs a vault path ending in .md, got: ' + arg);\n  return [{ json: { kind: 'triage', source: 'run-now', ref: arg.replace(/^\\/+/, ''), detail: 'Run now' } }];\n}\nreturn [{ json: { kind: 'scan', source: 'run-now', ref: 'ready', detail: 'Run now' } }];\n"
       }
     },
     {
@@ -392,7 +392,7 @@
     },
     {
       "id": "vl-12",
-      "name": "Sweep: scan Inbox",
+      "name": "Sweep: scan for ready notes",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
@@ -401,7 +401,7 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Safety net for missed events or a PC that was asleep. Dedupe in the queue\n// chain means this never stacks up more than one scan-inbox job.\nreturn [{ json: { kind: 'scan-inbox', source: 'sweep', ref: 'Inbox', detail: '15-minute sweep' } }];\n"
+        "jsCode": "// Safety net for missed events or a PC that was asleep. Dedupe in the queue\n// chain means this never stacks up more than one scan job.\nreturn [{ json: { kind: 'scan', source: 'sweep', ref: 'ready', detail: '15-minute sweep' } }];\n"
       }
     },
     {
@@ -598,7 +598,7 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Collect notes CT 107 received, and queue them only once the folder is idle\n// again: one job per note per sync, never a half-written file.\nconst s = $getWorkflowStaticData('global');\nconst cfg = $('Syncthing: settings').first().json;\nlet events = $input.all().map((i) => i.json);\nif (events.length === 1 && Array.isArray(events[0])) events = events[0];\nif (events.length === 1 && Array.isArray(events[0].data)) events = events[0].data;\ns.pending = s.pending || {};\nlet idle = false;\nfor (const e of events) {\n  if (typeof e.id === 'number' && e.id > (s.syncthingLastEvent || 0)) s.syncthingLastEvent = e.id;\n  const d = e.data || {};\n  if (d.folder !== cfg.folder) continue;\n  if (e.type === 'ItemFinished' && !d.error && d.type === 'file' && /\\.md$/i.test(d.item || '')) {\n    if (d.action === 'delete') delete s.pending[d.item]; else s.pending[d.item] = true;\n  }\n  if (e.type === 'FolderSummary' && d.summary && d.summary.state === 'idle' && !d.summary.needTotalItems) idle = true;\n}\nif (!idle) return [];\nconst notes = Object.keys(s.pending).filter((p) => !p.startsWith('.') && !p.startsWith('_agent/'));\ns.pending = {};\nreturn notes.map((ref) => ({ json: { kind: 'triage', source: 'syncthing', ref, detail: 'synced to CT 107' } }));\n"
+        "jsCode": "// Collect notes CT 107 received, and queue them only once the folder is idle\n// again: one job per note per sync, never a half-written file.\nconst s = $getWorkflowStaticData('global');\nconst cfg = $('Syncthing: settings').first().json;\nlet events = $input.all().map((i) => i.json);\nif (events.length === 1 && Array.isArray(events[0])) events = events[0];\nif (events.length === 1 && Array.isArray(events[0].data)) events = events[0].data;\ns.pending = s.pending || {};\nlet idle = false;\nfor (const e of events) {\n  if (typeof e.id === 'number' && e.id > (s.syncthingLastEvent || 0)) s.syncthingLastEvent = e.id;\n  const d = e.data || {};\n  if (d.folder !== cfg.folder) continue;\n  if (e.type === 'ItemFinished' && !d.error && d.type === 'file' && /\\.md$/i.test(d.item || '')) {\n    if (d.action === 'delete') delete s.pending[d.item]; else s.pending[d.item] = true;\n  }\n  if (e.type === 'FolderSummary' && d.summary && d.summary.state === 'idle' && !d.summary.needTotalItems) idle = true;\n}\nif (!idle) return [];\n// Only the inbox vault's ticket folders can hold work (docs/PHASE1.md section 2).\n// Edits anywhere else - discussions, plans, fixes, the hub - queue nothing.\nconst LOOP_FOLDERS = ['Errors/', 'Improvements/', 'Housekeeping/', 'Wishlist/'];\nconst notes = Object.keys(s.pending).filter((p) => LOOP_FOLDERS.some((f) => p.startsWith(f)));\ns.pending = {};\nreturn notes.map((ref) => ({ json: { kind: 'triage', source: 'syncthing', ref, detail: 'synced to CT 107' } }));\n"
       }
     },
     {
@@ -973,7 +973,7 @@
       "main": [
         [
           {
-            "node": "Sweep: scan Inbox",
+            "node": "Sweep: scan for ready notes",
             "type": "main",
             "index": 0
           },
@@ -985,7 +985,7 @@
         ]
       ]
     },
-    "Sweep: scan Inbox": {
+    "Sweep: scan for ready notes": {
       "main": [
         [
           {

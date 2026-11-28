@@ -6,7 +6,7 @@
 //
 // Queue: the n8n data table `loop_jobs` (created by n8n/setup-n8n.sh).
 //   job_key  kind:ref - at most one queued/running job per key
-//   kind     triage | scan-inbox | plane-item
+//   kind     triage | scan | plane-item   (scan: look for notes marked status: ready)
 //   source   syncthing | run-now | sweep | plane
 //   ref      vault-relative note path, or Plane work item id
 //   status   queued | running | done | failed
@@ -131,8 +131,8 @@ node('Run now', 'n8n-nodes-base.formTrigger', 2.2, {
   formDescription: 'Queue work for the PC worker now instead of waiting for the next sync or sweep.',
   formFields: { values: [
     { fieldLabel: 'Action', fieldType: 'dropdown', requiredField: true,
-      fieldOptions: { values: [{ option: 'Scan Inbox' }, { option: 'Process one note' }, { option: 'Retry a failed job' }] } },
-    { fieldLabel: 'Note path or job id', placeholder: 'Inbox/my-note.md  or  42' },
+      fieldOptions: { values: [{ option: 'Scan for ready notes' }, { option: 'Process one note' }, { option: 'Retry a failed job' }] } },
+    { fieldLabel: 'Note path or job id', placeholder: 'Improvements/my-note.md  or  42' },
   ] },
   options: {
     path: 'vault-loop/run-now',
@@ -152,7 +152,7 @@ if (action === 'Process one note') {
   if (!arg.endsWith('.md')) throw new Error('Process one note needs a vault path ending in .md, got: ' + arg);
   return [{ json: { kind: 'triage', source: 'run-now', ref: arg.replace(/^\\/+/, ''), detail: 'Run now' } }];
 }
-return [{ json: { kind: 'scan-inbox', source: 'run-now', ref: 'Inbox', detail: 'Run now' } }];
+return [{ json: { kind: 'scan', source: 'run-now', ref: 'ready', detail: 'Run now' } }];
 `, [420, 300]);
 link('Run now', 'Run now: route');
 
@@ -181,13 +181,13 @@ node('Every 15 minutes', 'n8n-nodes-base.scheduleTrigger', 1.2, {
   rule: { interval: [{ field: 'minutes', minutesInterval: 15 }] },
 }, [200, 500]);
 
-code('Sweep: scan Inbox', `
+code('Sweep: scan for ready notes', `
 // Safety net for missed events or a PC that was asleep. Dedupe in the queue
-// chain means this never stacks up more than one scan-inbox job.
-return [{ json: { kind: 'scan-inbox', source: 'sweep', ref: 'Inbox', detail: '15-minute sweep' } }];
+// chain means this never stacks up more than one scan job.
+return [{ json: { kind: 'scan', source: 'sweep', ref: 'ready', detail: '15-minute sweep' } }];
 `, [420, 500]);
-link('Every 15 minutes', 'Sweep: scan Inbox');
-link('Sweep: scan Inbox', 'Job');
+link('Every 15 minutes', 'Sweep: scan for ready notes');
+link('Sweep: scan for ready notes', 'Job');
 
 node('Running jobs', 'n8n-nodes-base.dataTable', 1, {
   resource: 'row', operation: 'get', dataTableId: TABLE,
@@ -262,7 +262,10 @@ for (const e of events) {
   if (e.type === 'FolderSummary' && d.summary && d.summary.state === 'idle' && !d.summary.needTotalItems) idle = true;
 }
 if (!idle) return [];
-const notes = Object.keys(s.pending).filter((p) => !p.startsWith('.') && !p.startsWith('_agent/'));
+// Only the inbox vault's ticket folders can hold work (docs/PHASE1.md section 2).
+// Edits anywhere else - discussions, plans, fixes, the hub - queue nothing.
+const LOOP_FOLDERS = ['Errors/', 'Improvements/', 'Housekeeping/', 'Wishlist/'];
+const notes = Object.keys(s.pending).filter((p) => LOOP_FOLDERS.some((f) => p.startsWith(f)));
 s.pending = {};
 return notes.map((ref) => ({ json: { kind: 'triage', source: 'syncthing', ref, detail: 'synced to CT 107' } }));
 `, [860, 880]);

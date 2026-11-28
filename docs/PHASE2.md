@@ -10,9 +10,9 @@ through n8n's API.
 | Trigger | Queues | Notes |
 |---|---|---|
 | **Plane webhook** `POST /webhook/vault-loop/plane` | `plane-item` for a work item moved to **Approved** | Other states and non-item events are ignored. If Plane's payload carries no state name, the item is queued anyway and the worker checks it |
-| **Run now** form `/form/vault-loop/run-now` | `scan-inbox`, or `triage` for one note, or requeues a `failed` job by id | Open it from the phone, or make it a Homarr tile |
-| **Every 15 minutes** | `scan-inbox` | Also marks a job `failed` when a worker claimed it and sent no report within 2 hours |
-| **Every minute**: Syncthing events | `triage` for each `.md` note CT 107 received | Waits until the vault folder is idle again, so one sync gives one job per note and never a half-written file |
+| **Run now** form `/form/vault-loop/run-now` | `scan` (look for notes marked `status: ready`), or `triage` for one note, or requeues a `failed` job by id | Open it from the phone, or make it a Homarr tile |
+| **Every 15 minutes** | `scan` | Also marks a job `failed` when a worker claimed it and sent no report within 2 hours |
+| **Every minute**: Syncthing events | `triage` for each `.md` note CT 107 received in `Errors/`, `Improvements/`, `Housekeeping/` or `Wishlist/` | Waits until the vault folder is idle again, so one sync gives one job per note and never a half-written file. Notes elsewhere in the vault queue nothing (`docs/PHASE1.md` section 2) |
 
 At most one job per `kind:ref` is queued or running at a time; a repeat event
 for the same note or item is dropped until that job is done or failed.
@@ -34,7 +34,7 @@ n8n must be running (`docs/N8N.md`). In its web UI:
 
 1. *Settings → n8n API → Create an API key*.
 2. In CT 107's Syncthing UI: *Actions → Settings → General → API Key*: copy it.
-   Also note the **folder ID** of the shared vault folder (the ID, not the
+   Also note the **folder ID** of the inbox vault's folder (the ID, not the
    label: *Edit* on the folder shows it).
 
 ## 2. Run the setup (inside CT 110)
@@ -67,8 +67,8 @@ rather than editing the workflow: setup overwrites the workflow each time.
 
 - Move a Plane work item to **Approved** → a `plane-item` row appears in
   *n8n → Overview → Data tables → loop_jobs*.
-- Write a note on the phone → within a minute or two, a `triage` row for it.
-- Open the Run now form and pick *Scan Inbox* → a `scan-inbox` row.
+- Change a note in the inbox vault's `Improvements/` (or another ticket folder) on the phone → within a minute or two, a `triage` row for it. A change in `Discussions/` gives none.
+- Open the Run now form and pick *Scan for ready notes* → a `scan` row.
 - Each trigger fires once per event: the same note synced twice while its job
   is still queued gives one row.
 
