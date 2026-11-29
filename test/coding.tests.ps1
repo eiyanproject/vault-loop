@@ -47,6 +47,8 @@ function Enqueue([string]$ref) {
   Invoke-RestMethod -Method Post "$($n8n.Url)/_enqueue" -ContentType 'application/json' -Body (@{ kind = 'plane-item'; ref = $ref } | ConvertTo-Json) | Out-Null
 }
 function Jobs { $j = Invoke-RestMethod "$($n8n.Url)/_jobs"; @($j) }
+# Assign first: Invoke-RestMethod pipes a JSON array as one object.
+function Captures { $c = Invoke-RestMethod "$($n8n.Url)/_captures"; $c }
 function Calls { @(Get-Content (Join-Path $dockerRoot 'calls.log') -ErrorAction SilentlyContinue | ForEach-Object { $_ | ConvertFrom-Json }) }
 function New-ApprovedItem([string]$ident, [string]$name, [string]$noteRef) {
   $p = Proj $ident
@@ -68,12 +70,14 @@ try {
   & pwsh -NoProfile -File (Join-Path $root 'pc\setup-plane.ps1') -Registry (Join-Path $vault 'Systems.md') -BaseUrl $plane.Url -Workspace ws -Member loop-bot -Apply *> $null
   Remove-Item Env:\PLANE_API_TOKEN
 
-  foreach ($t in @(@('worker-token', $workerToken), @('plane-token', $planeToken), @('claude-token', $claudeToken), @('github-token', $ghToken))) {
+  $ntfyToken = 'tn-' + [guid]::NewGuid().ToString('N')
+  foreach ($t in @(@('worker-token', $workerToken), @('plane-token', $planeToken), @('claude-token', $claudeToken), @('github-token', $ghToken), @('ntfy-token', $ntfyToken))) {
     Set-Content -Path (Join-Path $cfgDir $t[0]) -Value $t[1] -NoNewline
   }
   function Set-Config([int]$cap) {
     @{ n8nUrl = $n8n.Url; planeUrl = $plane.Url; planeWebUrl = 'https://plane.example.test'; workspace = 'ws'; vault = $vault
-       registry = 'Systems.md'; docker = (Join-Path $root 'test\fake-docker.ps1'); maxCodingPerDay = $cap; vaultsRoot = $dir } |
+       registry = 'Systems.md'; docker = (Join-Path $root 'test\fake-docker.ps1'); maxCodingPerDay = $cap; vaultsRoot = $dir
+       metricsUrls = @("$($n8n.Url)/vmA", "$($n8n.Url)/vmB"); ntfyUrl = "$($n8n.Url)/ntfy/topic" } |
       ConvertTo-Json | Set-Content -Path (Join-Path $cfgDir 'config.json') -Encoding utf8
   }
   Set-Config 10
@@ -109,6 +113,21 @@ try {
   Check "prompt: the item, the rules, no secret" ($prompt -match 'ALP-1 - Do the thing' -and $prompt -match 'Do the thing\.' -and $prompt -match 'NEEDS YOU' -and -not ($prompt -match [regex]::Escape($claudeToken)))
   $prBody = Get-Content -Raw (Join-Path $dockerRoot 'last-pr.md')
   Check "PR body: summary, Plane link, session" ($prBody -match 'Changed the thing' -and $prBody -match 'plane.example.test/ws/browse/ALP-1/' -and $prBody -match 'sess-ok')
+  # --- usage into both stores, and the phone alert ---------------------------------
+  $cap = @(Captures)
+  $vm = @($cap | Where-Object { $_.path -like '/vm*' })
+  Check "metrics: one post to each store" ((@($vm | Where-Object path -eq '/vmA/api/v1/import/prometheus').Count -eq 1) -and (@($vm | Where-Object path -eq '/vmB/api/v1/import/prometheus').Count -eq 1))
+  Check "metrics: both stores get the same samples and timestamp" ($vm.Count -eq 2 -and $vm[0].body -eq $vm[1].body -and $vm[0].query -eq $vm[1].query -and $vm[0].query -match 'timestamp=\d{13}')
+  Check "metrics: labelled job=vault-loop-worker" ($vm[0].query -match 'extra_label=job%3Dvault-loop-worker')
+  Check "metrics: the run and its outcome" ($vm[0].body -match '(?m)^vault_loop_coding_runs\{outcome="pr"\} 1$' -and $vm[0].body -match 'vault_loop_coding_turns\{outcome="pr"\} 12')
+  Check "metrics: tokens per model and type" ($vm[0].body -match 'vault_loop_coding_tokens\{type="output",model="claude-opus-5-5"\} 3400' -and $vm[0].body -match 'vault_loop_coding_tokens\{type="cache_read",model="claude-opus-5-5"\} 56000' -and $vm[0].body -match 'model="claude-haiku-5-5"')
+  $nt = @($cap | Where-Object { $_.path -eq '/ntfy/topic' })
+  $pr = @($nt | Where-Object { [uri]::UnescapeDataString($_.query) -match 'title=PR ready: ALP-1' })[0]
+  Check "alert: PR ready, linked to the PR" ($pr -and [uri]::UnescapeDataString($pr.query) -match 'click=https://github.com/o/alpha/pull/7' -and $pr.query -match 'priority=default' -and $pr.body -match 'Do the thing')
+  Check "alert: sent with the ntfy token" ($pr.auth -eq "Bearer $ntfyToken")
+  Check "alert: token-renewal reminder (expires in 10 days)" (@($nt | Where-Object { [uri]::UnescapeDataString($_.query) -match 'Renew the Claude token' }).Count -eq 1)
+  $allPosts = (@($cap | ForEach-Object { "$($_.query) $($_.auth) $($_.body)" }) -join ' ')
+  Check "no Claude, GitHub or Plane token in any post" (-not ($allPosts.Contains($claudeToken) -or $allPosts.Contains($ghToken) -or $allPosts.Contains($planeToken)))
   Check "no token in the log" (-not ((Get-ChildItem (Join-Path $cfgDir 'logs') | Get-Content -Raw) -match [regex]::Escape($claudeToken)))
 
   # --- not Approved, two repos, no change, needs you, error ------------------------
@@ -123,6 +142,8 @@ try {
   $i3 = Api POST "/projects/$($pb.id)/issues/" @{ name = 'Two repos'; state = (StateId 'BET' 'Approved') }
   Enqueue $i3.id
   $out = Run 'ok'
+  $nt = @(Captures | Where-Object { $_.path -eq '/ntfy/topic' -and [uri]::UnescapeDataString($_.query) -match 'title=Needs you: BET-1' })
+  Check "alert: needs you, high priority, links the item" ($nt.Count -eq 1 -and $nt[0].query -match 'priority=high' -and [uri]::UnescapeDataString($nt[0].query) -match 'click=https://plane.example.test/ws/browse/BET-1/')
   Check "two repos: Needs you, asks which, no containers" ((StateOf 'BET' 1) -eq 'Needs you' -and (@((Item 'BET' 1).comments)[0].comment_html -match 'which one') -and @(Calls | Where-Object step).Count -eq $before)
 
   $i4 = New-ApprovedItem 'ALP' 'Nothing to do' $null
@@ -141,12 +162,15 @@ try {
   Check "claude error: job failed, item Needs you" ((@(Jobs | Where-Object ref -eq $i6.id)[0].status -eq 'failed') -and (StateOf 'ALP' 5) -eq 'Needs you')
 
   # --- one coding job per run --------------------------------------------------------
-  $i7 = New-ApprovedItem 'ALP' 'First' $null; $i8 = New-ApprovedItem 'ALP' 'Second' $null
+  $i7 = New-ApprovedItem 'ALP' 'First' $null; $i8 = New-ApprovedItem 'ALP' '二番目の作業' $null
   Enqueue $i7.id; Enqueue $i8.id
   $out = Run 'ok'
   Check "one coding job per run: the second waits" ((@(Jobs | Where-Object ref -eq $i7.id)[0].status -eq 'done') -and (@(Jobs | Where-Object ref -eq $i8.id)[0].status -eq 'queued'))
   $out = Run 'ok'
   Check "...and runs on the next run" (@(Jobs | Where-Object ref -eq $i8.id)[0].status -eq 'done')
+  $ja = @(Captures | Where-Object { $_.path -eq '/ntfy/topic' -and $_.body -match '二番目の作業' })
+  Check "alert: Japanese item name arrives intact" ($ja.Count -eq 1)
+  Check "alert: the renewal reminder only once a day" (@(Captures | Where-Object { [uri]::UnescapeDataString($_.query) -match 'Renew the Claude token' }).Count -eq 1)
 
   # --- the daily cap -----------------------------------------------------------------
   Set-Config 1
@@ -167,6 +191,10 @@ try {
   Check "limit: job failed, says paused until" ($j9.status -eq 'failed' -and $j9.detail -match 'paused until')
   Check "limit: pause saved for the reset time" ([long]$st.pausedUntil -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
   Check "limit: item back to Approved (to be re-queued by Plane)" ((StateOf 'ALP' $i9.sequence_id) -eq 'Approved')
+  $lim = @(Captures | Where-Object { [uri]::UnescapeDataString($_.query) -match 'title=Coding paused' })
+  Check "alert: coding paused" ($lim.Count -eq 1 -and $lim[0].body -match 'paused until')
+  $lm = @(Captures | Where-Object { $_.path -eq '/vmA/api/v1/import/prometheus' -and $_.body -match 'outcome="limit"' })
+  Check "metrics: a limit hit is counted" ($lm.Count -eq 1)
   Check "limit: a comment explains" (@((Item 'ALP' $i9.sequence_id).comments | Where-Object comment_html -match 'usage limit').Count -eq 1)
   Enqueue $i9.id
   $out = Run 'ok'

@@ -53,6 +53,10 @@ param(
   [Parameter(ParameterSetName = 'Install', Mandatory)] [string]$Vault,
   [Parameter(ParameterSetName = 'Install')] [string]$Registry = 'Systems.md',
   [Parameter(ParameterSetName = 'Install')] [switch]$NoTask,
+  # Optional: ntfy topic URL for phone alerts (asks for an ntfy token), and
+  # VictoriaMetrics base URLs (one per store) for coding usage.
+  [Parameter(ParameterSetName = 'Install')] [string]$NtfyUrl,
+  [Parameter(ParameterSetName = 'Install')] [string[]]$MetricsUrl,
 
   [Parameter(ParameterSetName = 'Uninstall', Mandatory)] [switch]$Uninstall,
 
@@ -77,26 +81,40 @@ function Write-Utf8([string]$path, [string]$text) {
 
 if ($Install) {
   $vaultFull = (Resolve-Path -LiteralPath $Vault).Path
-  $cfg = [ordered]@{ n8nUrl = $N8nUrl.TrimEnd('/'); planeUrl = $PlaneUrl.TrimEnd('/'); planeWebUrl = $PlaneWebUrl.TrimEnd('/')
-                     workspace = $Workspace; vault = $vaultFull; registry = $Registry }
+  # Merge into an existing config.json, so settings added by hand (maxCodingPerDay,
+  # image ...) survive a re-install; the parameters given here win.
+  $cfgFile = Join-Path $ConfigDir 'config.json'
+  $cfg = [ordered]@{}
+  if (Test-Path $cfgFile) { (Get-Content -Raw $cfgFile | ConvertFrom-Json -AsHashtable).GetEnumerator() | ForEach-Object { $cfg[$_.Key] = $_.Value } }
+  $cfg.n8nUrl = $N8nUrl.TrimEnd('/'); $cfg.planeUrl = $PlaneUrl.TrimEnd('/'); $cfg.planeWebUrl = $PlaneWebUrl.TrimEnd('/')
+  $cfg.workspace = $Workspace; $cfg.vault = $vaultFull; $cfg.registry = $Registry
+  if ($NtfyUrl) { $cfg.ntfyUrl = $NtfyUrl }
+  # Split here: through pwsh -File a comma list arrives as one string.
+  if ($MetricsUrl) {
+    $cfg.metricsUrls = @($MetricsUrl | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().Trim("'", '"').TrimEnd('/') } | Where-Object { $_ })
+  }
   $haveW = Test-Path (Join-Path $ConfigDir 'worker-token')
   $haveP = Test-Path (Join-Path $ConfigDir 'plane-token')
   $haveC = Test-Path (Join-Path $ConfigDir 'claude-token')
+  $haveN = Test-Path (Join-Path $ConfigDir 'ntfy-token')
   Write-Host "Plan ($(if ($Apply) { 'APPLY' } else { 'plan only' }))"
   Write-Host "  folder        $ConfigDir  (config.json, logs\)"
   Write-Host "  config        $($cfg | ConvertTo-Json -Compress)"
   Write-Host "  worker-token  $(if ($haveW) { 'keep the one there' } else { 'ask for it (hidden)' })"
   Write-Host "  plane-token   $(if ($haveP) { 'keep the one there' } else { 'ask for it (hidden)' })"
   Write-Host "  claude-token  $(if ($haveC) { 'keep the one there' } else { 'ask for it (hidden; Enter to skip until Phase 4)' })"
+  if ($cfg.ntfyUrl) { Write-Host "  ntfy-token    $(if ($haveN) { 'keep the one there' } else { 'ask for it (hidden; Enter to skip: no phone alerts)' })" }
   if (-not $NoTask) { Write-Host "  task          '$TaskName': every 2 minutes, hidden, one run at a time, as you" }
   if (-not $Apply) { Write-Host "`nNothing changed. Re-run with -Apply."; exit 0 }
 
   New-Item -ItemType Directory -Force -Path (Join-Path $ConfigDir 'logs') | Out-Null
-  Write-Utf8 (Join-Path $ConfigDir 'config.json') ($cfg | ConvertTo-Json)
+  Write-Utf8 $cfgFile ($cfg | ConvertTo-Json)
   foreach ($t in @(@{ f = 'worker-token'; have = $haveW; q = "n8n worker token (contents of the n8n host's /root/worker-token)" },
                    @{ f = 'plane-token';  have = $haveP; q = "Plane API token of the bot account" },
                    @{ f = 'claude-token'; have = $haveC; optional = $true
-                      q = "Claude subscription token (from: docker run -it --rm vault-loop-agent claude setup-token), or Enter to skip" })) {
+                      q = "Claude subscription token (from: docker run -it --rm vault-loop-agent claude setup-token), or Enter to skip" },
+                   @{ f = 'ntfy-token'; have = ($haveN -or -not $cfg.ntfyUrl); optional = $true
+                      q = "ntfy token that may publish to the topic (ntfy token add <user>), or Enter to skip" })) {
     if ($t.have) { continue }
     $v = [System.Net.NetworkCredential]::new('', (Read-Host -AsSecureString $t.q)).Password.Trim()
     if (-not $v -and $t.optional) { continue }
@@ -287,7 +305,8 @@ try {
       }
       $why = if (-not $systems.Count) { 'needs you: systems: is empty - which system is this for?' } else { "needs you: not in the registry: $($unknown -join ', ')" }
       Update-Note $full $note @{ status = 'open' } $why
-      return @{ status = 'done'; detail = "${ref}: $why" }
+      return @{ status = 'done'; detail = "${ref}: $why"
+                alert = @{ title = "Needs you: $base"; msg = "$why ($ref)"; priority = 'high'; tags = 'raising_hand' } }
     }
 
     $created = @()
@@ -327,7 +346,7 @@ try {
       foreach ($file in Get-ChildItem $dir -Filter '*.md' -File) {
         if ($file.BaseName -ieq $f) { continue }
         if ((Read-Note $file.FullName).Fm['status'] -ne 'ready') { continue }
-        try { $results += Invoke-Triage "$f/$($file.Name)" }
+        try { $one = Invoke-Triage "$f/$($file.Name)"; $results += $one; if ($one.alert) { Send-Alert $one.alert } }
         catch { $results += @{ status = 'failed'; detail = "$f/$($file.Name): $($_.Exception.Message)" } }
       }
     }
@@ -396,6 +415,54 @@ try {
     return $null
   }
 
+  # ---- telemetry and alerts (both optional; a failure never fails a job) ----
+
+  # Usage into VictoriaMetrics: one sample set per coding job, posted once to
+  # each store (like the OCI box's push, so nothing lands twice).
+  $metricsUrls = @($cfg.metricsUrls | Where-Object { $_ })
+  function Send-Metrics([string[]]$lines) {
+    if (-not $metricsUrls.Count -or -not $lines.Count) { return }
+    $body = ($lines -join "`n") + "`n"
+    $q = "extra_label=$([uri]::EscapeDataString('job=vault-loop-worker'))&timestamp=$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
+    foreach ($u in $metricsUrls) {
+      try { Invoke-RestMethod -Method Post -Uri "$($u.TrimEnd('/'))/api/v1/import/prometheus?$q" -Body $body -ContentType 'text/plain' -TimeoutSec 10 | Out-Null }
+      catch { Log "  (metrics to $u failed: $($_.Exception.Message))" }
+    }
+  }
+  function Send-CodingMetrics($res, [double]$seconds) {
+    $o = if ($res.outcome) { $res.outcome } else { 'error' }
+    $lines = @("vault_loop_coding_runs{outcome=`"$o`"} 1", "vault_loop_coding_duration_seconds{outcome=`"$o`"} $([math]::Round($seconds))")
+    $cj = $res.claude
+    if ($cj -and $cj.num_turns) { $lines += "vault_loop_coding_turns{outcome=`"$o`"} $($cj.num_turns)" }
+    # Per model when Claude reports it (subagents included), else the main loop's totals.
+    $pairs = @(@('input', 'inputTokens', 'input_tokens'), @('output', 'outputTokens', 'output_tokens'),
+               @('cache_read', 'cacheReadInputTokens', 'cache_read_input_tokens'), @('cache_write', 'cacheCreationInputTokens', 'cache_creation_input_tokens'))
+    if ($cj -and $cj.modelUsage) {
+      foreach ($m in $cj.modelUsage.PSObject.Properties) {
+        $model = $m.Name -replace '[^\w.\-]', '_'
+        foreach ($t in $pairs) { $v = $m.Value.($t[1]); if ($null -ne $v) { $lines += "vault_loop_coding_tokens{type=`"$($t[0])`",model=`"$model`"} $v" } }
+      }
+    } elseif ($cj -and $cj.usage) {
+      foreach ($t in $pairs) { $v = $cj.usage.($t[2]); if ($null -ne $v) { $lines += "vault_loop_coding_tokens{type=`"$($t[0])`",model=`"unknown`"} $v" } }
+    }
+    Send-Metrics $lines
+  }
+
+  # Phone alerts through ntfy. Title, priority, tags and link go in the query
+  # string, so non-ASCII titles (an item name) are fine.
+  function Send-Alert($a) {
+    if (-not $a -or -not $cfg.ntfyUrl) { return }
+    $tok = Get-Secret 'ntfy-token' $null
+    if (-not $tok) { return }
+    $q = @("title=$([uri]::EscapeDataString($a.title))", "priority=$($a.priority)", "tags=$($a.tags)")
+    if ($a.click) { $q += "click=$([uri]::EscapeDataString($a.click))" }
+    $msg = "$($a.msg)"; if ($msg.Length -gt 1500) { $msg = $msg.Substring(0, 1500) + '...' }
+    try {
+      Invoke-RestMethod -Method Post -Uri "$($cfg.ntfyUrl)?$($q -join '&')" -Headers @{ Authorization = "Bearer $tok" } `
+        -Body ([System.Text.Encoding]::UTF8.GetBytes($msg)) -ContentType 'text/plain; charset=utf-8' -TimeoutSec 10 | Out-Null
+    } catch { Log "  (alert failed: $($_.Exception.Message))" }
+  }
+
   # One step in the agent image. Secrets and values go in as environment
   # variables named on the command line but valued from this process, so they
   # never appear in a command line or a log.
@@ -446,6 +513,7 @@ try {
     }
     if (-not $item) { return @{ status = 'done'; detail = "Plane item $itemId not found (deleted?)" } }
     $key = "$($proj.identifier)-$($item.sequence_id)"
+    $itemUrl = "$($cfg.planeWebUrl)/$($cfg.workspace)/browse/$key/"
     $stateName = (@(Get-All "/projects/$($proj.id)/states/") | Where-Object { $_.id -eq $item.state } | Select-Object -First 1).name
     if ($stateName -ne 'Approved') { return @{ status = 'done'; detail = "${key} is '$stateName', not Approved: skipped" } }
 
@@ -456,7 +524,8 @@ try {
     if ($why) {
       Set-ItemState $proj $item 'Needs you'; Add-ItemComment $proj $item "vault-loop: $why."
       Update-TicketNote $item @{} "needs you on ${key}: $why" $null
-      return @{ status = 'done'; detail = "${key}: needs you - $why" }
+      return @{ status = 'done'; detail = "${key}: needs you - $why"; outcome = 'needs-you'
+                alert = @{ title = "Needs you: $key"; msg = $why; priority = 'high'; tags = 'raising_hand'; click = $itemUrl } }
     }
     $claudeToken = Get-Secret 'claude-token' $null
     $ghToken = Get-Secret 'github-token' 'gh auth token'
@@ -541,12 +610,15 @@ exit 0
           $s = Get-State; $s.pausedUntil = ([DateTimeOffset]$until).ToUnixTimeSeconds(); Save-State $s
           $msg = "Claude's usage limit was hit; coding paused until $($until.ToString('yyyy-MM-dd HH:mm')), then $key is retried"
           # After the report: back to Approved re-queues it through Plane's webhook.
-          return @{ status = 'failed'; detail = "${key}: $msg"; requeue = @{ proj = $proj; item = $item; msg = $msg } }
+          return @{ status = 'failed'; detail = "${key}: $msg"; requeue = @{ proj = $proj; item = $item; msg = $msg }
+                    outcome = 'limit'; claude = $cj
+                    alert = @{ title = "Coding paused: usage limit"; msg = $msg; priority = 'default'; tags = 'hourglass'; click = $itemUrl } }
         }
         $err = if ($cj) { $claudeText.Trim() } else { 'no result from claude' }
         Set-ItemState $proj $item 'Needs you'; Add-ItemComment $proj $item "vault-loop: the coding run failed: $err (session $sid)"
         Update-TicketNote $item @{ status = 'queued' } "needs you on ${key}: the coding run failed (session $sid)" $null
-        return @{ status = 'failed'; detail = "${key}: claude failed: $err" }
+        return @{ status = 'failed'; detail = "${key}: claude failed: $err"; outcome = 'error'; claude = $cj
+                  alert = @{ title = "Coding failed: $key"; msg = $err; priority = 'high'; tags = 'x'; click = $itemUrl } }
       }
 
       $resPath = Join-Path $jobDir 'result.md'
@@ -555,10 +627,10 @@ exit 0
         $q = ($result -replace '^NEEDS YOU:\s*', '')
         Set-ItemState $proj $item 'Needs you'; Add-ItemComment $proj $item "vault-loop needs you: $q"
         Update-TicketNote $item @{ status = 'queued' } "needs you on ${key}: see the Plane comment (session $sid)" $null
-        return @{ status = 'done'; detail = "${key}: needs you - $(($q -split "`n")[0])" }
+        return @{ status = 'done'; detail = "${key}: needs you - $(($q -split "`n")[0])"; outcome = 'needs-you'; claude = $cj
+                  alert = @{ title = "Needs you: $key"; msg = $q; priority = 'high'; tags = 'raising_hand'; click = $itemUrl } }
       }
 
-      $itemUrl = "$($cfg.planeWebUrl)/$($cfg.workspace)/browse/$key/"
       Write-Utf8 (Join-Path $jobDir 'pr.md') ("$(if ($result) { $result } else { '(The agent wrote no summary.)' })`n`n---`nPlane: [$key]($itemUrl)`nClaude Code session: ``$sid```n`n🤖 Generated with [Claude Code](https://claude.com/claude-code)`n")
       $pub = Invoke-Agent 'publish' @("${vol}:/work", "${jobDir}:/job") @{ GH_TOKEN = $ghToken; BRANCH = $branch; TITLE = "$key $($item.name)" } @'
 set -e
@@ -572,7 +644,8 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
       if ($pub.Code -eq 3) {
         Set-ItemState $proj $item 'Needs you'; Add-ItemComment $proj $item "vault-loop: the agent finished without committing a change. Its notes: $result"
         Update-TicketNote $item @{ status = 'queued' } "needs you on ${key}: no change was made (session $sid)" $null
-        return @{ status = 'done'; detail = "${key}: no commits - needs you" }
+        return @{ status = 'done'; detail = "${key}: no commits - needs you"; outcome = 'no-change'; claude = $cj
+                  alert = @{ title = "Needs you: $key"; msg = "The agent made no change. Its notes: $result"; priority = 'high'; tags = 'raising_hand'; click = $itemUrl } }
       }
       if ($pub.Code -ne 0) { throw "publish failed (exit $($pub.Code)): $($pub.Out.Trim())" }
       $prUrl = (Get-Content -Raw (Join-Path $jobDir 'pr-url.txt')).Trim().Split("`n")[-1].Trim()
@@ -581,7 +654,8 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
       Set-ItemState $proj $item 'In review'
       Add-ItemComment $proj $item "vault-loop opened a pull request: $prUrl (Claude Code session $sid). Review and merge it on GitHub."
       Update-TicketNote $item @{ status = 'in-review' } "PR for ${key}: [$prUrl]($prUrl) - review and merge it (session ``$sid``)" $prUrl
-      return @{ status = 'done'; detail = "${key}: PR $prUrl (session $sid)" }
+      return @{ status = 'done'; detail = "${key}: PR $prUrl (session $sid)"; outcome = 'pr'; claude = $cj
+                alert = @{ title = "PR ready: $key"; msg = "$($item.name) - review and merge it"; priority = 'default'; tags = 'white_check_mark'; click = $prUrl } }
     } finally {
       foreach ($fn in 'result.md', 'claude.json', 'prompt.md') { $p = Join-Path $jobDir $fn; if (Test-Path $p) { Copy-Item $p $sessDir -Force } }
       & $docker volume rm -f $vol 2>&1 | Out-Null
@@ -609,6 +683,7 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
     }
     $handled++
     Log "job $($job.id) $($job.kind) $($job.ref)"
+    $jobStart = Get-Date
     try {
       $res = switch ($job.kind) {
         'triage'     { Invoke-Triage $job.ref }
@@ -618,6 +693,10 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
       }
     } catch {
       $res = @{ status = 'failed'; detail = "error: $($_.Exception.Message)" }
+      if ($job.kind -eq 'plane-item') {
+        $res.outcome = 'error'
+        $res.alert = @{ title = 'Coding failed'; msg = "$($job.ref): $($_.Exception.Message)"; priority = 'high'; tags = 'x' }
+      }
     }
     $detail = "$($res.detail)"
     if ($detail.Length -gt 1000) { $detail = $detail.Substring(0, 1000) + '...' }
@@ -625,6 +704,17 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
     Log "  -> $($res.status): $detail"
     # After the report: e.g. moving an item back to Approved re-queues it through
     # Plane's webhook, which needs this job to be finished first.
+    if ($job.kind -eq 'plane-item' -and ($res.outcome -or $res.status -eq 'failed')) { Send-CodingMetrics $res ((Get-Date) - $jobStart).TotalSeconds }
+    if ($res.alert) { Send-Alert $res.alert }
+    # Once a day while the Claude token has under 30 days left.
+    if ($res.claude -and $res.claude.credential_expires_at) {
+      $exp = [DateTimeOffset]::FromUnixTimeSeconds([long]$res.claude.credential_expires_at).LocalDateTime
+      $st = Get-State
+      if ($exp -lt (Get-Date).AddDays(30) -and $st.lastExpiryAlert -ne (Get-Date).ToString('yyyy-MM-dd')) {
+        $st.lastExpiryAlert = (Get-Date).ToString('yyyy-MM-dd'); Save-State $st
+        Send-Alert @{ title = 'Renew the Claude token'; msg = "It expires $($exp.ToString('yyyy-MM-dd')). Run claude setup-token again (docs/PHASE4.md)."; priority = 'default'; tags = 'key' }
+      }
+    }
     if ($res.requeue) {
       try { Set-ItemState $res.requeue.proj $res.requeue.item 'Approved'; Add-ItemComment $res.requeue.proj $res.requeue.item "vault-loop: $($res.requeue.msg)." }
       catch { Log "  (could not move it back to Approved: $($_.Exception.Message))" }

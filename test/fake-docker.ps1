@@ -51,7 +51,12 @@ switch ($step) {
       'ok' {
         Put '/work/commits' '1'
         Put '/job/result.md' "Changed the thing.`n`nTests: pc tests passed.`nVault notes edited: none."
-        Put '/job/claude.json' (@{ type = 'result'; subtype = 'success'; is_error = $false; result = 'done'; session_id = $sid } | ConvertTo-Json)
+        # Shaped like Claude Code's result: per-model usage, turns, token expiry (10 days away)
+        Put '/job/claude.json' (@{ type = 'result'; subtype = 'success'; is_error = $false; result = 'done'; session_id = $sid; num_turns = 12
+          usage = @{ input_tokens = 100; output_tokens = 50; cache_read_input_tokens = 900; cache_creation_input_tokens = 40 }
+          modelUsage = @{ 'claude-opus-5-5' = @{ inputTokens = 1200; outputTokens = 3400; cacheReadInputTokens = 56000; cacheCreationInputTokens = 7800 }
+                          'claude-haiku-5-5' = @{ inputTokens = 300; outputTokens = 90; cacheReadInputTokens = 0; cacheCreationInputTokens = 0 } }
+          credential_expires_at = [DateTimeOffset]::UtcNow.AddDays(10).ToUnixTimeSeconds() } | ConvertTo-Json -Depth 4)
       }
       'needsyou' {
         Put '/job/result.md' "NEEDS YOU: Which config file should change?"

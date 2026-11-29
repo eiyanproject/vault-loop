@@ -9,6 +9,9 @@ Prints the port it listens on (127.0.0.1) as its first line.
 Both need the X-Worker-Token header, like the real workflow (403 otherwise).
 
 Test hooks, no token: POST /_enqueue {"kind", "ref"} -> the job; GET /_jobs -> all jobs.
+
+Also a stand-in for VictoriaMetrics and ntfy: any POST under /vm<x>/ or /ntfy/ is
+recorded (path, query, Authorization, body) and answered 204; GET /_captures.
 """
 import json
 import sys
@@ -17,6 +20,7 @@ from urllib.parse import urlparse
 
 TOKEN = sys.argv[1]
 JOBS = []
+CAPTURES = []
 
 
 class H(BaseHTTPRequestHandler):
@@ -38,10 +42,20 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if urlparse(self.path).path == "/_jobs":
             return self.send(200, JOBS)
+        if urlparse(self.path).path == "/_captures":
+            return self.send(200, CAPTURES)
         self.send(404, {"message": "not found"})
 
     def do_POST(self):
-        path = urlparse(self.path).path
+        u = urlparse(self.path)
+        path = u.path
+        if path.startswith("/vm") or path.startswith("/ntfy/"):
+            n = int(self.headers.get("Content-Length") or 0)
+            CAPTURES.append({"path": path, "query": u.query, "auth": self.headers.get("Authorization", ""),
+                             "body": self.rfile.read(n).decode("utf-8")})
+            self.send_response(204)
+            self.end_headers()
+            return
         if path == "/_enqueue":
             b = self.body()
             job = {"id": len(JOBS) + 1, "kind": b["kind"], "ref": b.get("ref", ""), "source": "test",

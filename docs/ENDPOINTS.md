@@ -18,6 +18,7 @@ to the internet.
 |---|---|---|
 | `192.168.0.36:8384` | CT 107, Syncthing (eiyan2) | Vault sync hub. Web UI, and the REST API n8n polls for sync events |
 | `<loop-ip>:5678` | CT 110 `vault-loop`, n8n (eiyan2) | Queue, triggers, Run now form, worker API, `/metrics` |
+| `POST http://<store>:8428/api/v1/import/prometheus` | PC worker → each VictoriaMetrics store | LAN, no auth | Coding usage after each coding job (`docs/PHASE4.md`), as `job=vault-loop-worker` |
 | `https://<n8n-host>` | the same n8n, through Cloudflare Access → tunnel → OCI Caddy | You, from a browser anywhere. Whole hostname behind Access, no bypass; machines keep using `<loop-ip>` (`docs/N8N.md`) |
 | `<plane-ip>:80` | Plane CT (community script, eiyan2) | Tickets and roadmaps. `/god-mode/` is the instance admin |
 | `https://<plane-host>` | the same Plane, through Cloudflare Access → tunnel → OCI Caddy | You, from a browser anywhere. Machines keep using `<plane-ip>` (`docs/PLANE.md`) |
@@ -54,6 +55,7 @@ GitHub is **polled**, never a webhook: GitHub's servers can't reach the LAN.
 | Plane bot token, PC copy | `~\.vault-loop\plane-token` on the PC, written by `pc/worker.ps1 -Install` from a hidden prompt | `pc/worker.ps1` (`X-Api-Key`) | The bot must be a member of every project: `setup-plane.ps1 -Member` |
 | Claude subscription token | `~\.vault-loop\claude-token` on the PC, from `claude setup-token` (one year), written by `pc/worker.ps1 -Install` from a hidden prompt | the **code** container only, as `CLAUDE_CODE_OAUTH_TOKEN` | Renew before it expires; the worker warns in the last 30 days |
 | GitHub token for coding runs | `gh auth token` from the PC's `gh` login, or `~\.vault-loop\github-token` | the **fetch** and **publish** containers only, as `GH_TOKEN` | Never given to the container that runs Claude |
+| ntfy token, PC copy | `~\.vault-loop\ntfy-token` on the PC, written by `pc/worker.ps1 -Install -NtfyUrl ...` from a hidden prompt | `pc/worker.ps1` phone alerts (`Authorization: Bearer`) | A token of the ntfy user that may publish to the topic; optional |
 | Plane bot account API token | Created under the bot account in Plane (Phase 1) | PC worker (Phase 3) | Bot is a member of the loop's workspace only |
 | Plane webhook secret | Shown by Plane when the webhook is created | Not used yet | Kept for when signature checks are added |
 | Vault backup deploy key | CT 107: `/var/lib/vault-backup/id_ed25519`; the public half is a deploy key on the private vault repo | `vault-backup` timer, push over SSH to GitHub | Write access to that one repo only |

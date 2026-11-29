@@ -71,6 +71,15 @@ try {
   $out = & pwsh @wk @ia -Apply 2>&1 | Out-String
   Check "install writes config.json" (Test-Path (Join-Path $cfgDir 'config.json'))
   Check "install keeps existing token files" ((Get-Content (Join-Path $cfgDir 'plane-token') -Raw) -eq $planeToken -and (Get-Content (Join-Path $cfgDir 'claude-token') -Raw) -eq 'tc-test')
+  # A re-install merges into config.json: hand-added settings survive, new options land.
+  $cj = Get-Content -Raw (Join-Path $cfgDir 'config.json') | ConvertFrom-Json -AsHashtable
+  $cj.maxCodingPerDay = 5
+  $cj | ConvertTo-Json | Set-Content -Path (Join-Path $cfgDir 'config.json') -Encoding utf8
+  Set-Content -Path (Join-Path $cfgDir 'ntfy-token') -Value 'tn-test' -NoNewline
+  $out = & pwsh @wk @ia -NtfyUrl 'https://ntfy.example.test/topic' -MetricsUrl 'http://vm-a:8428/,http://vm-b:8428' -Apply 2>&1 | Out-String
+  $cj = Get-Content -Raw (Join-Path $cfgDir 'config.json') | ConvertFrom-Json
+  Check "re-install keeps hand-added settings" ($cj.maxCodingPerDay -eq 5)
+  Check "re-install adds ntfy and metrics" ($cj.ntfyUrl -eq 'https://ntfy.example.test/topic' -and (@($cj.metricsUrls) -join ',') -eq 'http://vm-a:8428,http://vm-b:8428')
 
   # --- notes ------------------------------------------------------------------------
   Write-Note 'Improvements/Ready one.md' @'

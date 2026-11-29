@@ -61,14 +61,52 @@ backticked `owner/name` per system that takes coding jobs, and may have a
    docker run -it --rm vault-loop-agent claude setup-token
    ```
    Open the link it prints, sign in, approve, and copy the token it prints.
-3. Re-run the worker install (`docs/PHASE3.md`); it keeps the tokens it has and
-   asks for `claude-token` at a hidden prompt. The task's time limit becomes 2
-   hours so a coding run can finish.
+3. Re-run the worker install (`docs/PHASE3.md`); it keeps the tokens and
+   settings it has and asks for `claude-token` at a hidden prompt. The task's
+   time limit becomes 2 hours so a coding run can finish. Add the optional
+   usage push and phone alerts (below) on the same command:
+   `-MetricsUrl http://<store-a>:8428,http://<store-b>:8428 -NtfyUrl https://<ntfy-host>/<topic>`
+   (it then asks for the ntfy token too).
 4. GitHub: the worker uses `gh auth token` from the PC's own `gh` login, or
    `~\.vault-loop\github-token` if that file exists.
 
 Renew the Claude token before it expires: the worker logs a warning in the last
 30 days (`credential_expires_at`).
+
+## Usage dashboard and phone alerts
+
+Both optional, both set by the worker install (`docs/PHASE3.md`), and neither
+can fail a job: a send that fails is only logged.
+
+**Usage in VictoriaMetrics.** After every coding job the worker posts that
+run's figures once to each store (`-MetricsUrl http://<store-a>:8428,http://<store-b>:8428`,
+one comma list), as `job="vault-loop-worker"`:
+
+| Metric | Labels | Value |
+|---|---|---|
+| `vault_loop_coding_runs` | `outcome`: pr, needs-you, no-change, error, limit | 1 per run |
+| `vault_loop_coding_tokens` | `type`: input, output, cache_read, cache_write; `model` | tokens, per model (subagents included) |
+| `vault_loop_coding_duration_seconds` | `outcome` | wall time of the run |
+| `vault_loop_coding_turns` | `outcome` | Claude Code's turns |
+
+Each is one sample per run, so totals are `sum_over_time(...[24h])`. The
+homelab-monitoring repo's `vault-loop` dashboard shows them: runs against the
+daily cap, PRs, Needs you, limit hits, tokens per day by type and model. It
+counts **the loop's** usage only, not your own Claude Code sessions.
+
+**Phone alerts through ntfy** (`-NtfyUrl https://<ntfy-host>/<topic>`, plus an
+ntfy token that may publish to that topic, asked for at a hidden prompt):
+
+| When | Title | Priority |
+|---|---|---|
+| A PR was opened | PR ready: `<item>` (opens the PR) | default |
+| An item went to Needs you (question, no change, several repos) | Needs you: `<item>` (opens the item) | high |
+| A ready note has no or an unknown system | Needs you: `<note>` | high |
+| A coding run failed | Coding failed: `<item>` | high |
+| The usage limit was hit | Coding paused: usage limit | default |
+| The Claude token has under 30 days left | Renew the Claude token (once a day) | default |
+
+The title goes in the query string, so item names in any language are fine.
 
 ## What it keeps
 
