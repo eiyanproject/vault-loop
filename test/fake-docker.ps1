@@ -1,0 +1,81 @@
+# A stand-in for `docker` when testing pc\worker.ps1's coding jobs. For tests only.
+# It never runs a container: it reads the --label vault-loop.step=<step> the worker
+# sets and acts that step out in folders under $env:FAKE_DOCKER_ROOT.
+#
+#   $env:FAKE_DOCKER_ROOT      where volumes live and calls.log is written
+#   $env:FAKE_AGENT_SCENARIO   what the "code" step does: ok | needsyou | nochange | limit | error
+#
+# calls.log gets one JSON line per call: the step, the -e names (never values),
+# the mounts, and whether any argument contained a secret's value.
+$root = $env:FAKE_DOCKER_ROOT
+New-Item -ItemType Directory -Force -Path (Join-Path $root 'vols') | Out-Null
+function Vol([string]$name) { $d = Join-Path $root "vols\$name"; New-Item -ItemType Directory -Force -Path $d | Out-Null; $d }
+
+if ($args[0] -eq 'volume') {
+  $name = $args[-1]
+  if ($args[1] -eq 'create') { Vol $name | Out-Null; Write-Output $name; exit 0 }
+  if ($args[1] -eq 'rm') { Remove-Item -Recurse -Force (Join-Path $root "vols\$name") -ErrorAction SilentlyContinue; Add-Content (Join-Path $root 'calls.log') (@{ removed = $name } | ConvertTo-Json -Compress); exit 0 }
+  exit 1
+}
+if ($args[0] -ne 'run') { exit 1 }
+
+$step = ''; $mounts = @{}; $envNames = @(); $secretOnCmd = $false
+$secrets = @($env:GH_TOKEN, $env:CLAUDE_CODE_OAUTH_TOKEN) | Where-Object { $_ }
+for ($i = 1; $i -lt $args.Count; $i++) {
+  $a = "$($args[$i])"
+  foreach ($sv in $secrets) { if ($a.Contains($sv)) { $secretOnCmd = $true } }
+  switch ($a) {
+    '--label' { $i++; if ("$($args[$i])" -match '^vault-loop\.step=(.+)$') { $step = $Matches[1] } }
+    '-v' { $i++; $m = [regex]::Match("$($args[$i])", '^(.*):(/[^:]*)$'); $mounts[$m.Groups[2].Value] = $m.Groups[1].Value }
+    '-e' { $i++; $envNames += "$($args[$i])" }
+  }
+}
+Add-Content (Join-Path $root 'calls.log') (@{ step = $step; env = $envNames; mounts = @($mounts.Keys | Sort-Object); secretOnCmd = $secretOnCmd } | ConvertTo-Json -Compress)
+
+function HostPath([string]$containerPath) {
+  $vol = $mounts['/work']
+  if ($containerPath -like '/job/*') { return Join-Path $mounts['/job'] ($containerPath.Substring(5)) }
+  if ($containerPath -like '/work/*') { $d = if ($vol -notmatch '[\\/]') { Vol $vol } else { $vol }; return Join-Path $d ($containerPath.Substring(6)) }
+}
+function Put([string]$p, [string]$text) { [System.IO.File]::WriteAllText((HostPath $p), $text) }
+
+switch ($step) {
+  'fetch' {
+    if ($env:FAKE_FETCH_FAIL) { Write-Output 'fatal: repository not found'; exit 1 }
+    Put '/work/commits' '0'; Put '/job/base.txt' 'base0'
+    exit 0
+  }
+  'code' {
+    $sid = 'sess-' + $env:FAKE_AGENT_SCENARIO
+    switch ($env:FAKE_AGENT_SCENARIO) {
+      'ok' {
+        Put '/work/commits' '1'
+        Put '/job/result.md' "Changed the thing.`n`nTests: pc tests passed.`nVault notes edited: none."
+        Put '/job/claude.json' (@{ type = 'result'; subtype = 'success'; is_error = $false; result = 'done'; session_id = $sid } | ConvertTo-Json)
+      }
+      'needsyou' {
+        Put '/job/result.md' "NEEDS YOU: Which config file should change?"
+        Put '/job/claude.json' (@{ type = 'result'; subtype = 'success'; is_error = $false; result = 'asked'; session_id = $sid } | ConvertTo-Json)
+      }
+      'nochange' {
+        Put '/job/result.md' 'Looked into it; nothing to change.'
+        Put '/job/claude.json' (@{ type = 'result'; subtype = 'success'; is_error = $false; result = 'nothing'; session_id = $sid } | ConvertTo-Json)
+      }
+      'limit' {
+        Put '/job/claude.json' (@{ type = 'result'; subtype = 'error_during_execution'; is_error = $true; result = "You've hit your session limit · resets 3:45pm"; session_id = $sid } | ConvertTo-Json)
+      }
+      'error' {
+        Put '/job/claude.json' (@{ type = 'result'; subtype = 'error_during_execution'; is_error = $true; result = 'boom'; session_id = $sid } | ConvertTo-Json)
+      }
+    }
+    if ($mounts['/home/node/.claude']) { [System.IO.File]::WriteAllText((Join-Path $mounts['/home/node/.claude'] "$sid.jsonl"), '{}') }
+    exit 0
+  }
+  'publish' {
+    if ((Get-Content -Raw (HostPath '/work/commits')).Trim() -eq '0') { exit 3 }
+    Copy-Item (HostPath '/job/pr.md') (Join-Path $root 'last-pr.md') -Force
+    Put '/job/pr-url.txt' 'https://github.com/o/alpha/pull/7'
+    exit 0
+  }
+}
+exit 2

@@ -652,11 +652,7 @@
             }
           ]
         },
-        "returnAll": false,
-        "limit": 1,
-        "orderBy": true,
-        "orderByColumn": "id",
-        "orderByDirection": "ASC"
+        "returnAll": true
       },
       "alwaysOutputData": true
     },
@@ -671,7 +667,7 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "const row = $input.all().map((i) => i.json).find((j) => j.id);\nif (!row) return [{ json: { job: null, id: -1, attempts: 0 } }];\nconst job = { id: row.id, kind: row.kind, source: row.source, ref: row.ref, detail: row.detail, attempts: (row.attempts || 0) + 1 };\nreturn [{ json: { job, id: row.id, attempts: job.attempts } }];\n"
+        "jsCode": "// Oldest queued job. With {\"kinds\": [...]} in the request body, the oldest of\n// those kinds only: the worker uses it to leave coding jobs queued while its\n// daily cap or a usage-limit pause is in force.\nconst body = $('Worker: next job').first().json.body || {};\nconst kinds = Array.isArray(body.kinds) && body.kinds.length ? body.kinds.map(String) : null;\nconst row = $input.all().map((i) => i.json).filter((j) => j.id && (!kinds || kinds.includes(j.kind)))\n  .sort((a, b) => a.id - b.id)[0];\nif (!row) return [{ json: { job: null, id: -1, attempts: 0 } }];\nconst job = { id: row.id, kind: row.kind, source: row.source, ref: row.ref, detail: row.detail, attempts: (row.attempts || 0) + 1 };\nreturn [{ json: { job, id: row.id, attempts: job.attempts } }];\n"
       }
     },
     {

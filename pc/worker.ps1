@@ -16,15 +16,21 @@
                    (an idea for a system that doesn't exist yet: back to idea,
                    "waits for Phase 5").
     scan           triage every ready note in the ticket folders.
-    plane-item     an Approved Plane item. Coding is Phase 4: reported failed
-                   for now, retry it from Run now once Phase 4 exists.
+    plane-item     an Approved Plane item: Claude Code makes the change in a
+                   container and the worker opens a PR (never merges). At most
+                   one per run, maxCodingPerDay a day (default 3), none while a
+                   usage-limit pause lasts; those wait in the queue. docs/PHASE4.md
 
-  Uses no Claude Code and no AI: triage is deterministic.
+  Triage uses no AI; only plane-item jobs run Claude Code.
 
   Everything it keeps is in -ConfigDir (default ~\.vault-loop):
     config.json    n8n and Plane addresses, workspace, inbox vault path
     worker-token   n8n's worker token (from the n8n host's TOKEN_FILE)
     plane-token    the bot account's Plane API token
+    claude-token   a 1-year Claude subscription token for coding runs (claude setup-token)
+    github-token   optional; without it the worker uses `gh auth token`
+    state.json     coding jobs started today, and any usage-limit pause
+    sessions\      each coding run's Claude Code session and summary, 30 days
     logs\          one file per day, deleted after 14 days
 
 .EXAMPLE
@@ -75,20 +81,25 @@ if ($Install) {
                      workspace = $Workspace; vault = $vaultFull; registry = $Registry }
   $haveW = Test-Path (Join-Path $ConfigDir 'worker-token')
   $haveP = Test-Path (Join-Path $ConfigDir 'plane-token')
+  $haveC = Test-Path (Join-Path $ConfigDir 'claude-token')
   Write-Host "Plan ($(if ($Apply) { 'APPLY' } else { 'plan only' }))"
   Write-Host "  folder        $ConfigDir  (config.json, logs\)"
   Write-Host "  config        $($cfg | ConvertTo-Json -Compress)"
   Write-Host "  worker-token  $(if ($haveW) { 'keep the one there' } else { 'ask for it (hidden)' })"
   Write-Host "  plane-token   $(if ($haveP) { 'keep the one there' } else { 'ask for it (hidden)' })"
+  Write-Host "  claude-token  $(if ($haveC) { 'keep the one there' } else { 'ask for it (hidden; Enter to skip until Phase 4)' })"
   if (-not $NoTask) { Write-Host "  task          '$TaskName': every 2 minutes, hidden, one run at a time, as you" }
   if (-not $Apply) { Write-Host "`nNothing changed. Re-run with -Apply."; exit 0 }
 
   New-Item -ItemType Directory -Force -Path (Join-Path $ConfigDir 'logs') | Out-Null
   Write-Utf8 (Join-Path $ConfigDir 'config.json') ($cfg | ConvertTo-Json)
   foreach ($t in @(@{ f = 'worker-token'; have = $haveW; q = "n8n worker token (contents of the n8n host's /root/worker-token)" },
-                   @{ f = 'plane-token';  have = $haveP; q = "Plane API token of the bot account" })) {
+                   @{ f = 'plane-token';  have = $haveP; q = "Plane API token of the bot account" },
+                   @{ f = 'claude-token'; have = $haveC; optional = $true
+                      q = "Claude subscription token (from: docker run -it --rm vault-loop-agent claude setup-token), or Enter to skip" })) {
     if ($t.have) { continue }
     $v = [System.Net.NetworkCredential]::new('', (Read-Host -AsSecureString $t.q)).Password.Trim()
+    if (-not $v -and $t.optional) { continue }
     if (-not $v) { throw "no $($t.f) given" }
     Write-Utf8 (Join-Path $ConfigDir $t.f) $v
   }
@@ -99,7 +110,7 @@ if ($Install) {
       -Argument "--headless `"$pwsh`" -NoProfile -NonInteractive -File `"$PSCommandPath`" -ConfigDir `"$ConfigDir`""
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 2)
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable `
-      -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+      -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 2)
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `
       -Description 'vault-loop: takes jobs from n8n and handles them (pc\worker.ps1)' -Force | Out-Null
     Write-Host "Scheduled task '$TaskName' registered."
@@ -326,21 +337,283 @@ try {
               detail = "scan: $($results.Count) ready note(s); " + (($results | ForEach-Object { $_.detail }) -join ' | ') }
   }
 
+  # ---- coding (Phase 4) ----
+  # An Approved item runs in three short containers sharing one Docker volume,
+  # so no step holds both keys (docs/PHASE4.md):
+  #   fetch   GitHub token, no Claude: clone, branch
+  #   code    Claude token, no GitHub token: claude -p edits, tests, commits locally
+  #   publish GitHub token, no Claude: push the branch, open the PR (never merge)
+
+  $image = if ($cfg.image) { $cfg.image } else { 'vault-loop-agent' }
+  $docker = if ($cfg.docker) { $cfg.docker } else { 'docker' }
+  $maxPerDay = if ($cfg.maxCodingPerDay) { [int]$cfg.maxCodingPerDay } else { 3 }
+  $vaultsRoot = if ($cfg.vaultsRoot) { $cfg.vaultsRoot } else { Split-Path $cfg.vault }
+  $statePath = Join-Path $ConfigDir 'state.json'
+  $sessionsDir = Join-Path $ConfigDir 'sessions'
+  $jobsDir = Join-Path $ConfigDir 'jobs'
+
+  function Get-State {
+    $s = if (Test-Path $statePath) { Get-Content -Raw $statePath | ConvertFrom-Json -AsHashtable } else { @{} }
+    if (-not $s.codingStarts) { $s.codingStarts = @() }
+    if (-not $s.pausedUntil) { $s.pausedUntil = 0 }
+    return $s
+  }
+  function Save-State($s) { Write-Utf8 $statePath ($s | ConvertTo-Json -Depth 4) }
+
+  # Why coding jobs must wait, or $null. Checked before each claim, so waiting
+  # coding jobs stay queued (jobs/next with kinds) and other jobs still run.
+  function Get-CodingBlock {
+    $s = Get-State
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if ([long]$s.pausedUntil -gt $now) {
+      return "paused for the usage limit until $([DateTimeOffset]::FromUnixTimeSeconds([long]$s.pausedUntil).LocalDateTime.ToString('yyyy-MM-dd HH:mm'))"
+    }
+    # Unix seconds: JSON date strings would come back as DateTime objects.
+    $midnight = ([DateTimeOffset](Get-Date).Date).ToUnixTimeSeconds()
+    $n = @($s.codingStarts | Where-Object { [long]$_ -ge $midnight }).Count
+    if ($n -ge $maxPerDay) { return "daily cap reached ($n of $maxPerDay coding jobs today)" }
+    return $null
+  }
+
+  # Claude's "You've hit your ... limit · resets 3:45pm": pause until that time
+  # (the next one, local), or an hour if it can't be read.
+  function Get-ResetTime([string]$text) {
+    $m = [regex]::Match($text, 'resets\s+(?:\w{3}\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?', 'IgnoreCase')
+    $now = Get-Date
+    if (-not $m.Success) { return $now.AddHours(1) }
+    $h = [int]$m.Groups[1].Value; $min = if ($m.Groups[2].Success) { [int]$m.Groups[2].Value } else { 0 }
+    $ap = $m.Groups[3].Value.ToLower()
+    if ($ap -eq 'pm' -and $h -lt 12) { $h += 12 } elseif ($ap -eq 'am' -and $h -eq 12) { $h = 0 }
+    $t = $now.Date.AddHours($h).AddMinutes($min)
+    if ($t -le $now) { $t = $t.AddDays(1) }
+    return $t
+  }
+
+  function Get-Secret([string]$file, [string]$fallbackCmd) {
+    $p = Join-Path $ConfigDir $file
+    if (Test-Path $p) { return (Get-Content -Raw $p).Trim() }
+    if ($fallbackCmd) { $v = (& ([scriptblock]::Create($fallbackCmd)) 2>$null | Out-String).Trim(); if ($v) { return $v } }
+    return $null
+  }
+
+  # One step in the agent image. Secrets and values go in as environment
+  # variables named on the command line but valued from this process, so they
+  # never appear in a command line or a log.
+  function Invoke-Agent([string]$step, [string[]]$mounts, [hashtable]$envs, [string]$script) {
+    $a = @('run', '--rm', '--label', "vault-loop.step=$step")
+    foreach ($m in $mounts) { $a += @('-v', $m) }
+    foreach ($k in $envs.Keys) { $a += @('-e', $k) }
+    $a += @($image, 'bash', '-lc', $script)
+    foreach ($k in $envs.Keys) { Set-Item "Env:$k" $envs[$k] }
+    try { $out = & $docker @a 2>&1 | Out-String; $code = $LASTEXITCODE }
+    finally { foreach ($k in $envs.Keys) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } }
+    return [pscustomobject]@{ Code = $code; Out = $out }
+  }
+
+  function ConvertFrom-Html([string]$h) {
+    $t = $h -replace '(?i)<br\s*/?>', "`n" -replace '(?i)</p>|</li>|</h\d>', "`n" -replace '<[^>]+>', ''
+    return ([System.Net.WebUtility]::HtmlDecode($t) -replace "`n{3,}", "`n`n").Trim()
+  }
+
+  function Set-ItemState($proj, $item, [string]$name) {
+    $st = @(Get-All "/projects/$($proj.id)/states/") | Where-Object { $_.name -eq $name } | Select-Object -First 1
+    if ($st) { Invoke-Plane PATCH "/projects/$($proj.id)/issues/$($item.id)/" @{ state = $st.id } | Out-Null }
+  }
+  function Add-ItemComment($proj, $item, [string]$text) {
+    Invoke-Plane POST "/projects/$($proj.id)/issues/$($item.id)/comments/" @{ comment_html = '<p>' + ((ConvertTo-Html $text) -replace "`n", '<br>') + '</p>' } | Out-Null
+  }
+
+  # The ticket note an item came from: triage wrote external_id "<note>#<system>".
+  function Update-TicketNote($item, [hashtable]$set, [string]$line, [string]$addPr) {
+    if ($item.external_source -ne 'vault-loop' -or -not $item.external_id) { return }
+    $ref = ($item.external_id -split '#')[0]
+    $full = Join-Path $cfg.vault ($ref -replace '/', [System.IO.Path]::DirectorySeparatorChar)
+    if (-not (Test-Path -LiteralPath $full)) { return }
+    $note = Read-Note $full
+    if ($addPr) {
+      $prs = @($note.Fm['pr'] | Where-Object { $_ }) + $addPr | Select-Object -Unique
+      $set['pr'] = '[' + ($prs -join ', ') + ']'
+    }
+    Update-Note $full $note $set $line
+  }
+
+  function Invoke-Coding($job) {
+    $itemId = "$($job.ref)"
+    $proj = $null; $item = $null
+    foreach ($p in @(if (-not $script:projects) { $script:projects = @(Get-All '/projects/') }; $script:projects)) {
+      $r = Invoke-Plane GET "/projects/$($p.id)/issues/$itemId/" -Allow 404
+      if ($r -and -not ($r.PSObject.Properties.Name -contains 'HttpAllowed')) { $proj = $p; $item = $r; break }
+    }
+    if (-not $item) { return @{ status = 'done'; detail = "Plane item $itemId not found (deleted?)" } }
+    $key = "$($proj.identifier)-$($item.sequence_id)"
+    $stateName = (@(Get-All "/projects/$($proj.id)/states/") | Where-Object { $_.id -eq $item.state } | Select-Object -First 1).name
+    if ($stateName -ne 'Approved') { return @{ status = 'done'; detail = "${key} is '$stateName', not Approved: skipped" } }
+
+    $row = @(Read-Registry $registryPath) | Where-Object { $_.Identifier -eq $proj.identifier } | Select-Object -First 1
+    $why = if (-not $row) { "project $($proj.identifier) is not in the registry" }
+           elseif ($row.Repos.Count -eq 0) { "$($row.System) has no repo yet" }
+           elseif ($row.Repos.Count -gt 1) { "$($row.System) has $($row.Repos.Count) repos ($($row.Repos -join ', ')): which one? Split the item per repo" }
+    if ($why) {
+      Set-ItemState $proj $item 'Needs you'; Add-ItemComment $proj $item "vault-loop: $why."
+      Update-TicketNote $item @{} "needs you on ${key}: $why" $null
+      return @{ status = 'done'; detail = "${key}: needs you - $why" }
+    }
+    $claudeToken = Get-Secret 'claude-token' $null
+    $ghToken = Get-Secret 'github-token' 'gh auth token'
+    if (-not $claudeToken) { throw "no claude-token in $ConfigDir - run worker.ps1 -Install ... -Apply (it asks for it)" }
+    if (-not $ghToken) { throw "no GitHub token: put one in $ConfigDir\github-token or sign in with gh" }
+
+    $repo = $row.Repos[0]
+    $slug = (($item.name.ToLower() -replace '[^a-z0-9]+', '-').Trim('-'))
+    if ($slug.Length -gt 40) { $slug = $slug.Substring(0, 40).Trim('-') }
+    $branch = "loop/$($key.ToLower())-$slug"
+    $s = Get-State
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $s.codingStarts = @(@($s.codingStarts | Where-Object { [long]$_ -ge $now - 7 * 86400 }) + $now)
+    Save-State $s
+    Set-ItemState $proj $item 'Agent working'
+    Update-TicketNote $item @{ status = 'in-progress' } "agent working on $key" $null
+
+    $jobDir = Join-Path $jobsDir "$($job.id)"
+    $sessDir = Join-Path $sessionsDir "$key-job$($job.id)"
+    New-Item -ItemType Directory -Force -Path $jobDir, $sessDir | Out-Null
+    $vol = "vault-loop-job-$($job.id)"
+    & $docker volume create $vol | Out-Null
+    try {
+      $vaultDir = if ($row.Vault) { Join-Path $vaultsRoot $row.Vault } else { $null }
+      $desc = ConvertFrom-Html "$($item.description_html)"
+      Write-Utf8 (Join-Path $jobDir 'prompt.md') @"
+You are the vault-loop coding agent, working unattended. Nobody will answer questions during this run.
+
+# Work item $key - $($item.name)
+
+$desc
+
+# Where you are
+
+- Repository: $repo, cloned at /work/repo (your working directory), on branch $branch.
+- The system's Obsidian vault (notes about this system): $(if ($vaultDir) { '/vault' } else { 'none for this system' }).
+
+# Rules
+
+1. First read the repository's CLAUDE.md and its README or handover docs, and follow them.
+2. Do only this work item. Ideas outside it go under "Follow-ups" in /job/result.md, not into the code.
+3. Run the repository's tests that can run here (there is no Docker inside this container). Say which ran, and which could not and why.
+4. Commit your work on the current branch with clear messages. Never push, never switch branches, never touch other repositories.
+5. Never print, log or commit a secret or the contents of an environment variable.
+6. $(if ($vaultDir) { 'Read /vault to orient. After the change, correct the notes in /vault that the change made wrong. Do not add new notes. List every note you edited.' } else { 'There is no vault for this system.' })
+7. Finish by writing /job/result.md: a short summary for the pull request - what changed and why, tests run, vault notes edited, follow-ups.
+8. If the item is unclear, too big for one change, or blocked: do not guess. Commit nothing, and write /job/result.md starting with the line "NEEDS YOU:" followed by your question.
+"@
+
+      $f = Invoke-Agent 'fetch' @("${vol}:/work", "${jobDir}:/job") @{ GH_TOKEN = $ghToken; REPO = $repo; BRANCH = $branch } @'
+set -e
+gh repo clone "$REPO" /work/repo -- --quiet
+cd /work/repo
+git checkout -q -b "$BRANCH"
+git config user.name "vault-loop"
+git config user.email "vault-loop@users.noreply.github.com"
+git rev-parse HEAD > /job/base.txt
+'@
+      if ($f.Code -ne 0) { throw "fetch failed (exit $($f.Code)): $($f.Out.Trim())" }
+
+      $mounts = @("${vol}:/work", "${jobDir}:/job", "${sessDir}:/home/node/.claude")
+      if ($vaultDir -and (Test-Path -LiteralPath $vaultDir)) { $mounts += "${vaultDir}:/vault" }
+      $c = Invoke-Agent 'code' $mounts @{ CLAUDE_CODE_OAUTH_TOKEN = $claudeToken } @'
+cd /work/repo
+# 90 minutes at most: n8n marks a job failed after 2 hours without a report
+timeout 90m claude -p "$(cat /job/prompt.md)" --output-format json --dangerously-skip-permissions > /job/claude.json
+echo $? > /job/claude.exit
+exit 0
+'@
+      if ($c.Code -ne 0) { throw "code step failed to start (exit $($c.Code)): $($c.Out.Trim())" }
+      $cjPath = Join-Path $jobDir 'claude.json'
+      $cj = if (Test-Path $cjPath) { try { Get-Content -Raw $cjPath | ConvertFrom-Json } catch { $null } } else { $null }
+      $sid = if ($cj) { $cj.session_id } else { '' }
+      $claudeText = if ($cj) { "$($cj.result) $($cj.errors -join ' ')" } else { '' }
+      if ($cj -and $cj.credential_expires_at) {
+        $exp = [DateTimeOffset]::FromUnixTimeSeconds([long]$cj.credential_expires_at).LocalDateTime
+        if ($exp -lt (Get-Date).AddDays(30)) { Log "  WARNING: the Claude token expires $($exp.ToString('yyyy-MM-dd')) - renew it (docs/PHASE4.md)" }
+      }
+      if (-not $cj -or $cj.is_error) {
+        if ($claudeText -match '(?i)limit') {
+          $until = Get-ResetTime $claudeText
+          $s = Get-State; $s.pausedUntil = ([DateTimeOffset]$until).ToUnixTimeSeconds(); Save-State $s
+          $msg = "Claude's usage limit was hit; coding paused until $($until.ToString('yyyy-MM-dd HH:mm')), then $key is retried"
+          # After the report: back to Approved re-queues it through Plane's webhook.
+          return @{ status = 'failed'; detail = "${key}: $msg"; requeue = @{ proj = $proj; item = $item; msg = $msg } }
+        }
+        $err = if ($cj) { $claudeText.Trim() } else { 'no result from claude' }
+        Set-ItemState $proj $item 'Needs you'; Add-ItemComment $proj $item "vault-loop: the coding run failed: $err (session $sid)"
+        Update-TicketNote $item @{ status = 'queued' } "needs you on ${key}: the coding run failed (session $sid)" $null
+        return @{ status = 'failed'; detail = "${key}: claude failed: $err" }
+      }
+
+      $resPath = Join-Path $jobDir 'result.md'
+      $result = if (Test-Path $resPath) { (Get-Content -Raw $resPath).Trim() } else { '' }
+      if ($result -match '^NEEDS YOU:') {
+        $q = ($result -replace '^NEEDS YOU:\s*', '')
+        Set-ItemState $proj $item 'Needs you'; Add-ItemComment $proj $item "vault-loop needs you: $q"
+        Update-TicketNote $item @{ status = 'queued' } "needs you on ${key}: see the Plane comment (session $sid)" $null
+        return @{ status = 'done'; detail = "${key}: needs you - $(($q -split "`n")[0])" }
+      }
+
+      $itemUrl = "$($cfg.planeWebUrl)/$($cfg.workspace)/browse/$key/"
+      Write-Utf8 (Join-Path $jobDir 'pr.md') ("$(if ($result) { $result } else { '(The agent wrote no summary.)' })`n`n---`nPlane: [$key]($itemUrl)`nClaude Code session: ``$sid```n`n🤖 Generated with [Claude Code](https://claude.com/claude-code)`n")
+      $pub = Invoke-Agent 'publish' @("${vol}:/work", "${jobDir}:/job") @{ GH_TOKEN = $ghToken; BRANCH = $branch; TITLE = "$key $($item.name)" } @'
+set -e
+cd /work/repo
+n=$(git rev-list --count "$(cat /job/base.txt)"..HEAD)
+[ "$n" -gt 0 ] || exit 3
+gh auth setup-git
+git push -q -u origin "$BRANCH"
+gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-url.txt
+'@
+      if ($pub.Code -eq 3) {
+        Set-ItemState $proj $item 'Needs you'; Add-ItemComment $proj $item "vault-loop: the agent finished without committing a change. Its notes: $result"
+        Update-TicketNote $item @{ status = 'queued' } "needs you on ${key}: no change was made (session $sid)" $null
+        return @{ status = 'done'; detail = "${key}: no commits - needs you" }
+      }
+      if ($pub.Code -ne 0) { throw "publish failed (exit $($pub.Code)): $($pub.Out.Trim())" }
+      $prUrl = (Get-Content -Raw (Join-Path $jobDir 'pr-url.txt')).Trim().Split("`n")[-1].Trim()
+
+      Invoke-Plane POST "/projects/$($proj.id)/issues/$($item.id)/links/" @{ title = "Pull request"; url = $prUrl } | Out-Null
+      Set-ItemState $proj $item 'In review'
+      Add-ItemComment $proj $item "vault-loop opened a pull request: $prUrl (Claude Code session $sid). Review and merge it on GitHub."
+      Update-TicketNote $item @{ status = 'in-review' } "PR for ${key}: [$prUrl]($prUrl) - review and merge it (session ``$sid``)" $prUrl
+      return @{ status = 'done'; detail = "${key}: PR $prUrl (session $sid)" }
+    } finally {
+      foreach ($fn in 'result.md', 'claude.json', 'prompt.md') { $p = Join-Path $jobDir $fn; if (Test-Path $p) { Copy-Item $p $sessDir -Force } }
+      & $docker volume rm -f $vol 2>&1 | Out-Null
+      Remove-Item -Recurse -Force $jobDir -ErrorAction SilentlyContinue
+    }
+  }
+
   # ---- the run ----
+
+  Get-ChildItem $sessionsDir -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-30) } | Remove-Item -Recurse -Force
 
   $started = Get-Date
   $handled = 0
+  $codedThisRun = $false
   while ($handled -lt $MaxJobs -and ((Get-Date) - $started).TotalSeconds -lt $MaxSeconds) {
-    $next = Invoke-Queue 'next' @{}
+    # At most one coding job per run, and none while capped or paused: those
+    # stay queued, and the other kinds still go through.
+    $block = if ($codedThisRun) { 'one coding job per run' } else { Get-CodingBlock }
+    $next = if ($block) { Invoke-Queue 'next' @{ kinds = @('triage', 'scan') } } else { Invoke-Queue 'next' @{} }
     $job = $next.job
-    if (-not $job) { break }
+    if (-not $job) {
+      if ($block -and -not $codedThisRun) { Write-Host "Coding jobs wait: $block." }   # not logged: it would repeat every 2 minutes
+      break
+    }
     $handled++
     Log "job $($job.id) $($job.kind) $($job.ref)"
     try {
       $res = switch ($job.kind) {
         'triage'     { Invoke-Triage $job.ref }
         'scan'       { Invoke-Scan }
-        'plane-item' { @{ status = 'failed'; detail = 'coding is Phase 4, not built yet - retry from Run now once it is' } }
+        'plane-item' { $codedThisRun = $true; Invoke-Coding $job }
         default      { @{ status = 'failed'; detail = "unknown job kind '$($job.kind)'" } }
       }
     } catch {
@@ -350,6 +623,12 @@ try {
     if ($detail.Length -gt 1000) { $detail = $detail.Substring(0, 1000) + '...' }
     Invoke-Queue 'report' @{ id = $job.id; status = $res.status; detail = $detail } | Out-Null
     Log "  -> $($res.status): $detail"
+    # After the report: e.g. moving an item back to Approved re-queues it through
+    # Plane's webhook, which needs this job to be finished first.
+    if ($res.requeue) {
+      try { Set-ItemState $res.requeue.proj $res.requeue.item 'Approved'; Add-ItemComment $res.requeue.proj $res.requeue.item "vault-loop: $($res.requeue.msg)." }
+      catch { Log "  (could not move it back to Approved: $($_.Exception.Message))" }
+    }
   }
   if ($handled -eq 0) { Write-Host 'Queue empty.' }
 } finally {

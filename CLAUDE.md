@@ -34,9 +34,15 @@ Invariants:
   are `__PLACEHOLDERS__` filled in by `n8n/setup-n8n.sh`.
 
 Tests (Docker only): `bash test/run-scripts.sh` and `bash test/run-n8n.sh`.
-PC helpers: `pwsh -File test/pc.tests.ps1` and `pwsh -File test/worker.tests.ps1`
-(both need `python` on PATH; they run against `test/fake-plane.py` and
-`test/fake-n8n.py`, never a real Plane, queue or scheduled task).
+PC helpers: `pwsh -File test/pc.tests.ps1`, `test/worker.tests.ps1` and
+`test/coding.tests.ps1` (they need `python` on PATH and run against
+`test/fake-plane.py`, `test/fake-n8n.py` and `test/fake-docker.ps1`, never a
+real Plane, queue, container, Claude or scheduled task).
+
+- Coding runs (`docs/PHASE4.md`): the step that holds the Claude token must
+  never get a GitHub token, and the steps that hold the GitHub token never run
+  Claude. Secrets go into containers as `-e NAME` valued from the environment,
+  never on a command line.
 
 ## Observability
 

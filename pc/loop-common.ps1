@@ -38,7 +38,16 @@ function Read-Registry([string]$path) {
     $want = & $cell 'name'
     if (-not $want) { $want = $system }
     $name = (($want -replace '[&+,:;$^}{*=?@#|''<>.()%!\-]', ' ') -replace '\s+', ' ').Trim()
-    $rows += [pscustomobject]@{ System = $system; Wanted = $want; Name = $name; Identifier = $m.Groups[1].Value.ToUpper() }
+    # Optional columns: Repo (backticked owner/name entries; "-" or "?" = none yet)
+    # and Vault (the system's own vault folder name; "-" = none).
+    $repos = @()
+    if ($col.ContainsKey('repo') -and $col['repo'] -lt $cells.Count) {
+      $repos = @([regex]::Matches($cells[$col['repo']], '`([\w.-]+/[\w.-]+)`') | ForEach-Object { $_.Groups[1].Value })
+    }
+    $vault = & $cell 'vault'
+    if ($vault -eq '-') { $vault = '' }
+    $rows += [pscustomobject]@{ System = $system; Wanted = $want; Name = $name; Identifier = $m.Groups[1].Value.ToUpper()
+                                Repos = $repos; Vault = $vault }
   }
   if (-not $rows.Count) { throw "the '## For the loop' table in $path has no rows with a Plane identifier" }
   return $rows

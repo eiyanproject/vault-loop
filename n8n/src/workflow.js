@@ -282,12 +282,18 @@ node('Worker: next job', 'n8n-nodes-base.webhook', 2, {
 node('Queued jobs', 'n8n-nodes-base.dataTable', 1, {
   resource: 'row', operation: 'get', dataTableId: TABLE,
   ...where(['status', 'eq', 'queued']),
-  returnAll: false, limit: 1, orderBy: true, orderByColumn: 'id', orderByDirection: 'ASC',
+  returnAll: true,
 }, [420, 1100], { alwaysOutputData: true });
 link('Worker: next job', 'Queued jobs');
 
 code('Pick oldest', `
-const row = $input.all().map((i) => i.json).find((j) => j.id);
+// Oldest queued job. With {"kinds": [...]} in the request body, the oldest of
+// those kinds only: the worker uses it to leave coding jobs queued while its
+// daily cap or a usage-limit pause is in force.
+const body = $('Worker: next job').first().json.body || {};
+const kinds = Array.isArray(body.kinds) && body.kinds.length ? body.kinds.map(String) : null;
+const row = $input.all().map((i) => i.json).filter((j) => j.id && (!kinds || kinds.includes(j.kind)))
+  .sort((a, b) => a.id - b.id)[0];
 if (!row) return [{ json: { job: null, id: -1, attempts: 0 } }];
 const job = { id: row.id, kind: row.kind, source: row.source, ref: row.ref, detail: row.detail, attempts: (row.attempts || 0) + 1 };
 return [{ json: { job, id: row.id, attempts: job.attempts } }];

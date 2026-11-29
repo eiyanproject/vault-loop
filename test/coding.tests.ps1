@@ -1,0 +1,180 @@
+# Tests for pc\worker.ps1's coding jobs (Phase 4), against test\fake-n8n.py,
+# test\fake-plane.py and test\fake-docker.ps1. No real container, Claude, GitHub,
+# Plane or scheduled task is touched. Needs python on PATH.
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$pass = 0; $fail = 0
+function Check([string]$name, [bool]$cond) {
+  if ($cond) { Write-Host "PASS  $name"; $script:pass++ } else { Write-Host "FAIL  $name" -ForegroundColor Red; $script:fail++ }
+}
+$py = Get-Command python -ErrorAction SilentlyContinue
+if (-not $py) { Write-Host 'SKIP  coding: python not found'; exit 0 }
+
+$dir = Join-Path ([System.IO.Path]::GetTempPath()) ("vault-loop-coding-" + [guid]::NewGuid())
+$vault = Join-Path $dir 'inbox'; $cfgDir = Join-Path $dir 'cfg'; $dockerRoot = Join-Path $dir 'docker'
+New-Item -ItemType Directory -Path $vault, $cfgDir, $dockerRoot, (Join-Path $dir 'AlphaVault') | Out-Null
+$planeToken = 'tp-' + [guid]::NewGuid().ToString('N'); $workerToken = 'tw-' + [guid]::NewGuid().ToString('N')
+$claudeToken = 'tc-' + [guid]::NewGuid().ToString('N'); $ghToken = 'tg-' + [guid]::NewGuid().ToString('N')
+
+function Start-Fake([string]$script, [string[]]$fakeArgs, [string]$name) {
+  $pf = Join-Path $dir "$name.port"
+  $p = Start-Process -FilePath $py.Source -ArgumentList (@('-I', (Join-Path $root "test\$script")) + $fakeArgs) `
+         -RedirectStandardOutput $pf -PassThru -WindowStyle Hidden
+  for ($i = 0; $i -lt 50 -and -not ((Test-Path $pf) -and (Get-Content $pf -Raw)); $i++) { Start-Sleep -Milliseconds 100 }
+  return @{ Proc = $p; Url = "http://127.0.0.1:$((Get-Content $pf -Raw).Trim())" }
+}
+function Write-Note([string]$rel, [string]$text) {
+  $full = Join-Path $vault $rel
+  New-Item -ItemType Directory -Force -Path (Split-Path $full) | Out-Null
+  [System.IO.File]::WriteAllText($full, ($text -replace "`r`n", "`n"), [System.Text.UTF8Encoding]::new($false))
+}
+function Note([string]$rel) { [System.IO.File]::ReadAllText((Join-Path $vault $rel)) }
+
+$plane = Start-Fake 'fake-plane.py' @($planeToken, '0', '1', 'u-bot') 'plane'
+$n8n = Start-Fake 'fake-n8n.py' @($workerToken) 'n8n'
+$h = @{ 'X-Api-Key' = $planeToken }
+function Api([string]$method, [string]$path, $body = $null) {
+  $p = @{ Method = $method; Uri = "$($plane.Url)/api/v1/workspaces/ws$path"; Headers = $h }
+  if ($body) { $p.Body = ($body | ConvertTo-Json -Depth 5); $p.ContentType = 'application/json' }
+  Invoke-RestMethod @p
+}
+function Dump { Invoke-RestMethod "$($plane.Url)/_dump" }
+function Proj([string]$ident) { @((Dump).projects | Where-Object identifier -eq $ident)[0] }
+function StateId([string]$ident, [string]$name) { @((Proj $ident).states | Where-Object name -eq $name)[0].id }
+function Item([string]$ident, [int]$seq) { @((Proj $ident).issues | Where-Object sequence_id -eq $seq)[0] }
+function StateOf([string]$ident, [int]$seq) { $p = Proj $ident; $i = Item $ident $seq; @($p.states | Where-Object id -eq $i.state)[0].name }
+function Enqueue([string]$ref) {
+  Invoke-RestMethod -Method Post "$($n8n.Url)/_enqueue" -ContentType 'application/json' -Body (@{ kind = 'plane-item'; ref = $ref } | ConvertTo-Json) | Out-Null
+}
+function Jobs { $j = Invoke-RestMethod "$($n8n.Url)/_jobs"; @($j) }
+function Calls { @(Get-Content (Join-Path $dockerRoot 'calls.log') -ErrorAction SilentlyContinue | ForEach-Object { $_ | ConvertFrom-Json }) }
+function New-ApprovedItem([string]$ident, [string]$name, [string]$noteRef) {
+  $p = Proj $ident
+  $b = @{ name = $name; description_html = '<p>Do the <b>thing</b>.</p>'; state = (StateId $ident 'Approved') }
+  if ($noteRef) { $b.external_source = 'vault-loop'; $b.external_id = "$noteRef#alpha" }
+  Api POST "/projects/$($p.id)/issues/" $b
+}
+
+try {
+  Write-Note 'Systems.md' @'
+## For the loop
+
+| System | Name | Repo | Plane project | Vault |
+|---|---|---|---|---|
+| alpha | Alpha | `o/alpha` | `ALP` | `AlphaVault` |
+| beta | Beta | `o/b1`, `o/b2` | `BET` | - |
+'@
+  $env:PLANE_API_TOKEN = $planeToken
+  & pwsh -NoProfile -File (Join-Path $root 'pc\setup-plane.ps1') -Registry (Join-Path $vault 'Systems.md') -BaseUrl $plane.Url -Workspace ws -Member loop-bot -Apply *> $null
+  Remove-Item Env:\PLANE_API_TOKEN
+
+  foreach ($t in @(@('worker-token', $workerToken), @('plane-token', $planeToken), @('claude-token', $claudeToken), @('github-token', $ghToken))) {
+    Set-Content -Path (Join-Path $cfgDir $t[0]) -Value $t[1] -NoNewline
+  }
+  function Set-Config([int]$cap) {
+    @{ n8nUrl = $n8n.Url; planeUrl = $plane.Url; planeWebUrl = 'https://plane.example.test'; workspace = 'ws'; vault = $vault
+       registry = 'Systems.md'; docker = (Join-Path $root 'test\fake-docker.ps1'); maxCodingPerDay = $cap; vaultsRoot = $dir } |
+      ConvertTo-Json | Set-Content -Path (Join-Path $cfgDir 'config.json') -Encoding utf8
+  }
+  Set-Config 10
+  $env:FAKE_DOCKER_ROOT = $dockerRoot
+  $wk = @('-NoProfile', '-File', (Join-Path $root 'pc\worker.ps1'), '-ConfigDir', $cfgDir)
+  function Run([string]$scenario) { $env:FAKE_AGENT_SCENARIO = $scenario; & pwsh @wk 2>&1 | Out-String }
+
+  # --- the happy path -----------------------------------------------------------------
+  Write-Note 'Improvements/Do it.md' "---`ntype: improvement`nstatus: queued`nsystems: [alpha]`nplane: [ALP-1]`n---`n# Do the thing`n"
+  $i1 = New-ApprovedItem 'ALP' 'Do the thing' 'Improvements/Do it.md'
+  Enqueue $i1.id
+  $out = Run 'ok'
+  $job = @(Jobs | Where-Object ref -eq $i1.id)[0]
+  Check "ok: job done with the PR in its detail" ($job.status -eq 'done' -and $job.detail -match 'pull/7' -and $job.detail -match 'sess-ok')
+  Check "ok: item moved to In review" ((StateOf 'ALP' 1) -eq 'In review')
+  $it = Item 'ALP' 1
+  Check "ok: PR linked on the item" (@($it.links | Where-Object url -eq 'https://github.com/o/alpha/pull/7').Count -eq 1)
+  Check "ok: a comment names the PR and session" (@($it.comments | Where-Object comment_html -match 'pull/7' | Where-Object comment_html -match 'sess-ok').Count -eq 1)
+  $n = Note 'Improvements/Do it.md'
+  Check "ok: note in-review with pr: and a Loop line" ($n -match '(?m)^status: in-review$' -and $n -match 'pr: \[https://github.com/o/alpha/pull/7\]' -and $n -match 'review and merge it')
+  $c = Calls | Where-Object { $_.step }
+  $fetch = @($c | Where-Object step -eq 'fetch')[0]; $code = @($c | Where-Object step -eq 'code')[0]; $pub = @($c | Where-Object step -eq 'publish')[0]
+  Check "keys: fetch gets GitHub only" (($fetch.env -contains 'GH_TOKEN') -and -not ($fetch.env -contains 'CLAUDE_CODE_OAUTH_TOKEN'))
+  Check "keys: code gets Claude only" (($code.env -contains 'CLAUDE_CODE_OAUTH_TOKEN') -and -not ($code.env -contains 'GH_TOKEN'))
+  Check "keys: publish gets GitHub only" (($pub.env -contains 'GH_TOKEN') -and -not ($pub.env -contains 'CLAUDE_CODE_OAUTH_TOKEN'))
+  Check "keys: no secret on any command line" (@($c | Where-Object secretOnCmd).Count -eq 0)
+  Check "code step sees the system's vault" ($code.mounts -contains '/vault')
+  Check "the job volume is removed afterwards" (@(Calls | Where-Object removed).Count -ge 1 -and -not (Test-Path (Join-Path $dockerRoot 'vols\vault-loop-job-1')))
+  Check "the job folder is cleaned up" (-not (Test-Path (Join-Path $cfgDir 'jobs\1')))
+  $sd = Get-ChildItem (Join-Path $cfgDir 'sessions') -Directory | Select-Object -First 1
+  Check "session kept: transcript, summary, prompt" ($sd -and (Test-Path (Join-Path $sd.FullName 'sess-ok.jsonl')) -and (Test-Path (Join-Path $sd.FullName 'result.md')) -and (Test-Path (Join-Path $sd.FullName 'prompt.md')))
+  $prompt = Get-Content -Raw (Join-Path $sd.FullName 'prompt.md')
+  Check "prompt: the item, the rules, no secret" ($prompt -match 'ALP-1 - Do the thing' -and $prompt -match 'Do the thing\.' -and $prompt -match 'NEEDS YOU' -and -not ($prompt -match [regex]::Escape($claudeToken)))
+  $prBody = Get-Content -Raw (Join-Path $dockerRoot 'last-pr.md')
+  Check "PR body: summary, Plane link, session" ($prBody -match 'Changed the thing' -and $prBody -match 'plane.example.test/ws/browse/ALP-1/' -and $prBody -match 'sess-ok')
+  Check "no token in the log" (-not ((Get-ChildItem (Join-Path $cfgDir 'logs') | Get-Content -Raw) -match [regex]::Escape($claudeToken)))
+
+  # --- not Approved, two repos, no change, needs you, error ------------------------
+  $i2 = New-ApprovedItem 'ALP' 'Later' $null
+  Api PATCH "/projects/$((Proj 'ALP').id)/issues/$($i2.id)/" @{ state = (StateId 'ALP' 'Proposed') } | Out-Null
+  Enqueue $i2.id
+  $before = @(Calls | Where-Object step).Count
+  $out = Run 'ok'
+  Check "not Approved: skipped, no containers" ((@(Jobs | Where-Object ref -eq $i2.id)[0].detail -match "not Approved") -and @(Calls | Where-Object step).Count -eq $before)
+
+  $pb = Proj 'BET'
+  $i3 = Api POST "/projects/$($pb.id)/issues/" @{ name = 'Two repos'; state = (StateId 'BET' 'Approved') }
+  Enqueue $i3.id
+  $out = Run 'ok'
+  Check "two repos: Needs you, asks which, no containers" ((StateOf 'BET' 1) -eq 'Needs you' -and (@((Item 'BET' 1).comments)[0].comment_html -match 'which one') -and @(Calls | Where-Object step).Count -eq $before)
+
+  $i4 = New-ApprovedItem 'ALP' 'Nothing to do' $null
+  Enqueue $i4.id
+  $out = Run 'nochange'
+  Check "no commits: Needs you, no PR" ((StateOf 'ALP' 3) -eq 'Needs you' -and -not (Item 'ALP' 3).links)
+
+  $i5 = New-ApprovedItem 'ALP' 'Unclear' $null
+  Enqueue $i5.id
+  $out = Run 'needsyou'
+  Check "agent asks: Needs you with its question" ((StateOf 'ALP' 4) -eq 'Needs you' -and (@((Item 'ALP' 4).comments)[0].comment_html -match 'Which config file'))
+
+  $i6 = New-ApprovedItem 'ALP' 'Explodes' $null
+  Enqueue $i6.id
+  $out = Run 'error'
+  Check "claude error: job failed, item Needs you" ((@(Jobs | Where-Object ref -eq $i6.id)[0].status -eq 'failed') -and (StateOf 'ALP' 5) -eq 'Needs you')
+
+  # --- one coding job per run --------------------------------------------------------
+  $i7 = New-ApprovedItem 'ALP' 'First' $null; $i8 = New-ApprovedItem 'ALP' 'Second' $null
+  Enqueue $i7.id; Enqueue $i8.id
+  $out = Run 'ok'
+  Check "one coding job per run: the second waits" ((@(Jobs | Where-Object ref -eq $i7.id)[0].status -eq 'done') -and (@(Jobs | Where-Object ref -eq $i8.id)[0].status -eq 'queued'))
+  $out = Run 'ok'
+  Check "...and runs on the next run" (@(Jobs | Where-Object ref -eq $i8.id)[0].status -eq 'done')
+
+  # --- the daily cap -----------------------------------------------------------------
+  Set-Config 1
+  Invoke-RestMethod -Method Post "$($n8n.Url)/_enqueue" -ContentType 'application/json' -Body '{"kind":"triage","ref":"Discussions/x.md"}' | Out-Null
+  $i9 = New-ApprovedItem 'ALP' 'Capped' $null
+  Enqueue $i9.id
+  $out = Run 'ok'
+  Check "cap: the coding job stays queued" (@(Jobs | Where-Object ref -eq $i9.id)[0].status -eq 'queued' -and (StateOf 'ALP' $i9.sequence_id) -eq 'Approved')
+  Check "cap: other jobs still run" (@(Jobs | Where-Object ref -eq 'Discussions/x.md')[0].status -eq 'done')
+  Check "cap: the run says why" ($out -match 'daily cap reached')
+
+  # --- the usage limit ---------------------------------------------------------------
+  Set-Config 100
+  Remove-Item (Join-Path $cfgDir 'state.json')   # forget today's count, keep the cap high
+  $out = Run 'limit'
+  $j9 = @(Jobs | Where-Object ref -eq $i9.id)[0]
+  $st = Get-Content -Raw (Join-Path $cfgDir 'state.json') | ConvertFrom-Json
+  Check "limit: job failed, says paused until" ($j9.status -eq 'failed' -and $j9.detail -match 'paused until')
+  Check "limit: pause saved for the reset time" ([long]$st.pausedUntil -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+  Check "limit: item back to Approved (to be re-queued by Plane)" ((StateOf 'ALP' $i9.sequence_id) -eq 'Approved')
+  Check "limit: a comment explains" (@((Item 'ALP' $i9.sequence_id).comments | Where-Object comment_html -match 'usage limit').Count -eq 1)
+  Enqueue $i9.id
+  $out = Run 'ok'
+  Check "paused: coding waits, says why" (@(Jobs | Where-Object { $_.ref -eq $i9.id -and $_.status -eq 'queued' }).Count -eq 1 -and $out -match 'paused for the usage limit')
+} finally {
+  foreach ($f in $plane, $n8n) { Stop-Process -Id $f.Proc.Id -Force -ErrorAction SilentlyContinue }
+  Remove-Item Env:\FAKE_DOCKER_ROOT, Env:\FAKE_AGENT_SCENARIO -ErrorAction SilentlyContinue
+  Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+}
+Write-Host "coding: $pass passed, $fail failed"
+exit $fail

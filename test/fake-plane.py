@@ -125,6 +125,25 @@ class H(BaseHTTPRequestHandler):
                 if b["member"] not in proj["members"]:
                     proj["members"].append(b["member"])
                 return self.send(201, {"id": str(uuid.uuid4()), "member": b["member"], "role": b.get("role")})
+        if kind == "issues" and len(rest) >= 3:
+            item = next((i for i in proj["issues"] if i["id"] == rest[2]), None)
+            if item is None:
+                return self.send(404, {"error": "Work item not found"})
+            if len(rest) == 3:
+                if method == "GET":
+                    return self.send(200, item)
+                if method == "PATCH":
+                    b = self.body()
+                    if b.get("state") and b["state"] not in [st["id"] for st in proj["states"]]:
+                        return self.send(400, {"state": ["State is not valid"]})
+                    item.update(b)
+                    return self.send(200, item)
+            if len(rest) == 4 and rest[3] in ("links", "comments") and method == "POST":
+                b = self.body()
+                entry = {"id": str(uuid.uuid4()), **b}
+                item.setdefault(rest[3], []).append(entry)
+                return self.send(201, entry)
+            return self.send(405, {"detail": "method not allowed"})
         if kind == "issues" and len(rest) == 2:
             q = parse_qs(urlparse(self.path).query)
             if method == "GET":

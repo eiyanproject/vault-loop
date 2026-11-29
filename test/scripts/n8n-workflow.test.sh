@@ -96,6 +96,16 @@ rq "report detail kept" ".[]|select(.id==$JID)|.detail" "PR opened"
 post plane '{"event":"issue","action":"updated","data":{"id":"item-1","state":{"name":"Approved"}}}' >/dev/null
 rq "done job can be queued again" '[.[]|select(.ref=="item-1")]|length' "2"
 
+# kinds filter: the worker leaves coding jobs queued while it is capped
+post plane '{"event":"issue","action":"updated","data":{"id":"item-2","state":{"name":"Approved"}}}' >/dev/null
+post jobs/next '{"kinds":["triage","scan"]}' -H "X-Worker-Token: $TOKEN" >/dev/null
+eq "kinds filter skips other kinds" "$(jq -r '.job' /tmp/body)" "null"
+rq "skipped job stays queued" '.[]|select(.ref=="item-2")|.status' "queued"
+post jobs/next '{"kinds":["plane-item"]}' -H "X-Worker-Token: $TOKEN" >/dev/null
+eq "kinds filter picks the oldest of that kind" "$(jq -r '.job.ref' /tmp/body)" "item-1"
+post jobs/next '{}' -H "X-Worker-Token: $TOKEN" >/dev/null
+eq "no kinds: the next oldest" "$(jq -r '.job.ref' /tmp/body)" "item-2"
+
 # Run now form
 fcode=$(curl -sS -m 30 -o /tmp/form -w '%{http_code}' "$U/form/vault-loop/run-now"); eq "Run now form page loads" "$fcode" "200"
 grep -q 'Vault loop: run now' /tmp/form && ok "form shows its title" || no "form title missing"

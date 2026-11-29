@@ -62,13 +62,15 @@ try {
   # --- install (plan, then apply without a task) -------------------------------------
   Set-Content -Path (Join-Path $cfgDir 'worker-token') -Value $workerToken -NoNewline
   Set-Content -Path (Join-Path $cfgDir 'plane-token') -Value $planeToken -NoNewline
+  # every token install would ask for, or its hidden prompt waits for input forever
+  Set-Content -Path (Join-Path $cfgDir 'claude-token') -Value 'tc-test' -NoNewline
   $wk = @('-NoProfile', '-File', (Join-Path $root 'pc\worker.ps1'), '-ConfigDir', $cfgDir, '-TaskName', "vault-loop-test-$([guid]::NewGuid())")
   $ia = @('-Install', '-N8nUrl', $n8n.Url, '-PlaneUrl', $plane.Url, '-PlaneWebUrl', 'https://plane.example.test', '-Workspace', 'ws', '-Vault', $vault, '-NoTask')
   $out = & pwsh @wk @ia 2>&1 | Out-String
   Check "install plan changes nothing" ($out -match 'Nothing changed' -and -not (Test-Path (Join-Path $cfgDir 'config.json')))
   $out = & pwsh @wk @ia -Apply 2>&1 | Out-String
   Check "install writes config.json" (Test-Path (Join-Path $cfgDir 'config.json'))
-  Check "install keeps existing token files" ((Get-Content (Join-Path $cfgDir 'plane-token') -Raw) -eq $planeToken)
+  Check "install keeps existing token files" ((Get-Content (Join-Path $cfgDir 'plane-token') -Raw) -eq $planeToken -and (Get-Content (Join-Path $cfgDir 'claude-token') -Raw) -eq 'tc-test')
 
   # --- notes ------------------------------------------------------------------------
   Write-Note 'Improvements/Ready one.md' @'
@@ -123,6 +125,9 @@ somewhere
   Invoke-RestMethod -Method Post "$($n8n.Url)/_enqueue" -ContentType 'application/json' -Body '{"kind":"mystery","ref":"x"}' | Out-Null
 
   $out = & pwsh @wk 2>&1 | Out-String
+  # A coding job ends that run's coding, and other kinds after it wait for the
+  # next run (one coding job per run): run again, as the task would.
+  $out += & pwsh @wk 2>&1 | Out-String
   $jobs = Invoke-RestMethod "$($n8n.Url)/_jobs"
   $byRef = @{}; foreach ($j in $jobs) { $byRef[$j.ref] = $j }
   $store = Invoke-RestMethod "$($plane.Url)/_dump"
@@ -165,7 +170,7 @@ somewhere
   Check "CRLF note: stays CRLF, no BOM" (-not ($txt -match "[^`r]`n") -and -not ($raw[0] -eq 0xEF))
   Check "CRLF note: plane: added after status, systems block list kept" ($txt -match "status: queued`r`nplane: \[BET-2\]`r`n" -and $txt -match "systems:`r`n  - beta`r`n")
 
-  Check "plane-item: failed until Phase 4" ($byRef['some-item-id'].status -eq 'failed' -and $byRef['some-item-id'].detail -match 'Phase 4')
+  Check "plane-item for a missing item: done, not found" ($byRef['some-item-id'].status -eq 'done' -and $byRef['some-item-id'].detail -match 'not found')
   Check "unknown kind: failed" ($byRef['x'].status -eq 'failed')
 
   # --- retry after a crash: the item exists, the note was never written back ---------
