@@ -16,7 +16,7 @@ import sys
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 TOKEN = sys.argv[1]
 # Optional: allow at most LIMIT API requests per WINDOW seconds, then answer 429
@@ -25,7 +25,12 @@ LIMIT = int(sys.argv[2]) if len(sys.argv) > 2 else 0
 WINDOW = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 HITS = []
 RATE = {"limited": 0}
-STORE = {"projects": []}   # each project: {id, name, identifier, states: [], labels: []}
+# Who the token belongs to, for the project-membership check on work items.
+ACTOR = sys.argv[4] if len(sys.argv) > 4 else "u-bot"
+STORE = {"projects": []}   # each project: {id, name, identifier, states, labels, members, issues}
+# Workspace members: the owner (who made the token) and a bot account.
+MEMBERS = [{"id": "u-owner", "email": "owner@example.test", "display_name": "owner"},
+           {"id": "u-bot", "email": "bot@example.test", "display_name": "loop-bot"}]
 WRITES = {"n": 0}
 # Plane 1.5.0 Project.FORBIDDEN_IDENTIFIER_CHARS_PATTERN, checked on name and identifier
 FORBIDDEN = r"^.*[&+,:;$^}{*=?@#|'<>.()%!-].*$"
@@ -42,7 +47,7 @@ def page(items):
 
 
 def public(obj):
-    return {k: v for k, v in obj.items() if k not in ("states", "labels")}
+    return {k: v for k, v in obj.items() if k not in ("states", "labels", "members", "issues")}
 
 
 class H(BaseHTTPRequestHandler):
@@ -80,7 +85,9 @@ class H(BaseHTTPRequestHandler):
                                  {"Retry-After": str(WINDOW)})
             HITS.append(now)
         parts = [p for p in path.split("/") if p]
-        # api v1 workspaces <slug> projects [<id> (states|labels) [<id>]]
+        # api v1 workspaces <slug> members | projects [<id> (states|labels|project-members|issues) [<id>]]
+        if parts[:3] == ["api", "v1", "workspaces"] and len(parts) == 5 and parts[4] == "members" and method == "GET":
+            return self.send(200, MEMBERS)
         if parts[:3] != ["api", "v1", "workspaces"] or len(parts) < 5 or parts[4] != "projects":
             return self.send(404, {"detail": "not found"})
         rest = parts[5:]
@@ -99,14 +106,51 @@ class H(BaseHTTPRequestHandler):
                 if any(p["identifier"] == ident for p in STORE["projects"]):
                     return self.send(409, {"identifier": "The project identifier is already taken"})
                 p = {"id": str(uuid.uuid4()), "name": b["name"], "identifier": ident, "labels": [],
+                     "members": ["u-owner"], "issues": [],
                      "states": [{"id": str(uuid.uuid4()), "name": n, "group": g, "default": d, "color": "#000000"}
                                 for n, g, d in DEFAULT_STATES]}
                 STORE["projects"].append(p)
                 return self.send(201, public(p))
         proj = next((p for p in STORE["projects"] if p["id"] == rest[0]), None)
-        if proj is None or len(rest) < 2 or rest[1] not in ("states", "labels"):
+        if proj is None or len(rest) < 2 or rest[1] not in ("states", "labels", "project-members", "issues"):
             return self.send(404, {"detail": "not found"})
         kind = rest[1]
+        if kind == "project-members" and len(rest) == 2:
+            if method == "GET":
+                return self.send(200, [m for m in MEMBERS if m["id"] in proj["members"]])
+            if method == "POST":
+                b = self.body()
+                if b.get("member") not in [m["id"] for m in MEMBERS]:
+                    return self.send(400, {"member": ["Member not found in workspace"]})
+                if b["member"] not in proj["members"]:
+                    proj["members"].append(b["member"])
+                return self.send(201, {"id": str(uuid.uuid4()), "member": b["member"], "role": b.get("role")})
+        if kind == "issues" and len(rest) == 2:
+            q = parse_qs(urlparse(self.path).query)
+            if method == "GET":
+                ext, src = q.get("external_id", [None])[0], q.get("external_source", [None])[0]
+                if ext and src:
+                    hit = next((i for i in proj["issues"] if i.get("external_id") == ext and i.get("external_source") == src), None)
+                    return self.send(200, hit) if hit else self.send(404, {"error": "Work item not found"})
+                return self.send(200, page(proj["issues"]))
+            if method == "POST":
+                # Plane only lets project members create work items.
+                if ACTOR not in proj["members"]:
+                    return self.send(403, {"error": "You don't have the required permissions."})
+                b = self.body()
+                if not b.get("name"):
+                    return self.send(400, {"name": ["This field is required."]})
+                if b.get("state") and b["state"] not in [st["id"] for st in proj["states"]]:
+                    return self.send(400, {"state": ["State is not valid"]})
+                if b.get("external_id") and b.get("external_source"):
+                    dup = next((i for i in proj["issues"] if i.get("external_id") == b["external_id"]
+                                and i.get("external_source") == b["external_source"]), None)
+                    if dup:
+                        return self.send(409, {"error": "Issue with the same external id and external source already exists",
+                                               "id": dup["id"]})
+                item = {"id": str(uuid.uuid4()), "sequence_id": len(proj["issues"]) + 1, "project": proj["id"], **b}
+                proj["issues"].append(item)
+                return self.send(201, item)
         items = proj[kind]
         if len(rest) == 2:
             if method == "GET":

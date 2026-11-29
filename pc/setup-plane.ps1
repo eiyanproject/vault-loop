@@ -23,9 +23,14 @@ param(
   [Parameter(Mandatory)] [string]$Registry,
   [Parameter(Mandatory)] [string]$BaseUrl,
   [Parameter(Mandatory)] [string]$Workspace,
+  # A workspace member (email or display name) to add to every project as a
+  # project Member, e.g. the agent's bot account. Plane only lets project
+  # members create work items there.
+  [string]$Member,
   [switch]$Apply
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'loop-common.ps1')
 
 # The loop's states. Names matter: n8n queues a coding job on exactly "Approved".
 # Plane wants every state in a group; "Proposed" becomes each project's default.
@@ -44,50 +49,6 @@ $Labels = @(
   @{ name = 'small';    color = '#A3A3A3' }
 )
 
-function Read-Registry([string]$path) {
-  if (-not (Test-Path -LiteralPath $path)) { throw "registry not found: $path" }
-  $lines = Get-Content -LiteralPath $path -Encoding utf8
-  $start = [array]::FindIndex($lines, [Predicate[string]]{ param($l) $l -match '^##\s+For the loop\s*$' })
-  if ($start -lt 0) { throw "no '## For the loop' section in $path" }
-  $rows = @()
-  $col = $null   # column name -> index, from the header row
-  for ($i = $start + 1; $i -lt $lines.Count; $i++) {
-    $l = $lines[$i].Trim()
-    if ($l -match '^##\s') { break }
-    if (-not $l.StartsWith('|')) {
-      if ($col -and $l -ne '') { break }   # first text after the table ends it
-      continue
-    }
-    $cells = @($l.Trim('|').Split('|') | ForEach-Object { $_.Trim() })
-    if (-not $col) {
-      # Columns are found by their header, so their order and extra columns don't matter.
-      $col = @{}
-      for ($c = 0; $c -lt $cells.Count; $c++) { $col[$cells[$c].ToLower()] = $c }
-      foreach ($need in 'system', 'plane project') {
-        if (-not $col.ContainsKey($need)) { throw "the '## For the loop' table has no '$need' column" }
-      }
-      continue
-    }
-    if ($l -match '^\|[\s:|-]+\|$') { continue }   # separator row
-    $cell = { param($n) if ($col.ContainsKey($n) -and $col[$n] -lt $cells.Count) { ($cells[$col[$n]] -replace '`', '').Trim() } else { '' } }
-    $system = & $cell 'system'
-    $m = [regex]::Match($cells[$col['plane project']], '`([A-Za-z0-9]{1,12})`')
-    if (-not $system -or -not $m.Success) {
-      Write-Host "  skip  row without a Plane identifier: $l"
-      continue
-    }
-    # The project's name: the Name column when there is one, else the system id.
-    # Plane refuses these characters in a name (Project.FORBIDDEN_IDENTIFIER_CHARS_PATTERN,
-    # 1.5.0), so they become spaces. Projects are matched by identifier, never by name.
-    $want = & $cell 'name'
-    if (-not $want) { $want = $system }
-    $name = (($want -replace '[&+,:;$^}{*=?@#|''<>.()%!\-]', ' ') -replace '\s+', ' ').Trim()
-    $rows += [pscustomobject]@{ System = $system; Wanted = $want; Name = $name; Identifier = $m.Groups[1].Value.ToUpper() }
-  }
-  if (-not $rows.Count) { throw "the '## For the loop' table in $path has no rows with a Plane identifier" }
-  return $rows
-}
-
 $token = $env:PLANE_API_TOKEN
 if (-not $token) {
   $sec = Read-Host -AsSecureString 'Plane API token (input hidden)'
@@ -95,43 +56,7 @@ if (-not $token) {
 }
 if (-not $token) { throw 'no API token: set PLANE_API_TOKEN or type it at the prompt' }
 
-$api = $BaseUrl.TrimEnd('/') + "/api/v1/workspaces/$Workspace"
-$headers = @{ 'X-Api-Key' = $token; 'Accept' = 'application/json' }
-
-function Invoke-Plane([string]$method, [string]$path, $body = $null) {
-  $p = @{ Method = $method; Uri = "$api$path"; Headers = $headers; SkipHttpErrorCheck = $true
-          StatusCodeVariable = 'code'; ResponseHeadersVariable = 'rh' }
-  if ($null -ne $body) { $p.Body = ($body | ConvertTo-Json -Depth 5); $p.ContentType = 'application/json' }
-  # Plane limits each API token (API_KEY_RATE_LIMIT, 60/minute by default) and a
-  # full setup needs more than that. On 429, wait as long as Plane says, then retry.
-  for ($attempt = 1; ; $attempt++) {
-    $r = Invoke-RestMethod @p
-    if ($code -ne 429 -or $attempt -gt 10) { break }
-    $wait = 60
-    if ($rh -and $rh['Retry-After']) { [int]::TryParse(@($rh['Retry-After'])[0], [ref]$wait) | Out-Null }
-    $wait = [Math]::Max(1, $wait)
-    Write-Host "         (Plane's rate limit: waiting $wait s, then retrying)"
-    Start-Sleep -Seconds $wait
-  }
-  if ($code -eq 401 -or $code -eq 403) { throw "Plane refused the token (HTTP $code) for $method $path" }
-  if ($code -ge 400) {
-    $detail = if ($r -is [string]) { $r } else { $r | ConvertTo-Json -Compress -Depth 5 }
-    throw "Plane answered HTTP $code for $method ${path}: $detail"
-  }
-  return $r
-}
-
-function Get-All([string]$path) {
-  $all = @(); $cursor = $null
-  do {
-    $q = '?per_page=1000' + ($(if ($cursor) { "&cursor=$cursor" } else { '' }))
-    $r = Invoke-Plane GET "$path$q"
-    if ($r.PSObject.Properties.Name -contains 'results') { $all += @($r.results) } else { $all += @($r) }
-    $more = ($r.PSObject.Properties.Name -contains 'next_page_results') -and $r.next_page_results
-    $cursor = if ($more) { $r.next_cursor } else { $null }
-  } while ($cursor)
-  return $all
-}
+Set-PlaneClient $BaseUrl $Workspace $token
 
 $rows = Read-Registry $Registry
 Write-Host ("Plane {0}  workspace {1}  {2}" -f $BaseUrl, $Workspace, $(if ($Apply) { 'APPLY' } else { 'plan only' }))
@@ -139,6 +64,13 @@ Write-Host ("Registry: {0} system(s)" -f $rows.Count)
 
 $projects = Get-All '/projects/'
 $changes = 0
+
+$memberUser = $null
+if ($Member) {
+  $memberUser = Get-All '/members/' | Where-Object { $_.email -ieq $Member -or $_.display_name -ieq $Member } | Select-Object -First 1
+  if (-not $memberUser) { throw "no workspace member '$Member' (email or display name) in workspace $Workspace - invite it to the workspace first" }
+  Write-Host ("Member to add to every project: {0}" -f $memberUser.display_name)
+}
 
 foreach ($row in $rows) {
   $proj = $projects | Where-Object { $_.identifier -eq $row.Identifier } | Select-Object -First 1
@@ -195,6 +127,18 @@ foreach ($row in $rows) {
       $changes++
       Write-Host ("         label {0,-14} create" -f $lab.name)
       if ($Apply) { Invoke-Plane POST "/projects/$($proj.id)/labels/" @{ name = $lab.name; color = $lab.color } | Out-Null }
+    }
+  }
+
+  if ($memberUser) {
+    $members = if ($proj) { @(Get-All "/projects/$($proj.id)/project-members/") } else { @() }
+    if ($members | Where-Object { $_.id -eq $memberUser.id }) {
+      Write-Host ("         member {0,-13} ok" -f $memberUser.display_name)
+    } else {
+      $changes++
+      Write-Host ("         member {0,-13} add (role Member)" -f $memberUser.display_name)
+      # role 15 = Member in Plane (20 Admin, 5 Guest)
+      if ($Apply) { Invoke-Plane POST "/projects/$($proj.id)/project-members/" @{ member = $memberUser.id; role = 15 } | Out-Null }
     }
   }
 }

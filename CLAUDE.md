@@ -34,8 +34,9 @@ Invariants:
   are `__PLACEHOLDERS__` filled in by `n8n/setup-n8n.sh`.
 
 Tests (Docker only): `bash test/run-scripts.sh` and `bash test/run-n8n.sh`.
-PC helpers: `pwsh -File test/pc.tests.ps1` (the Plane part needs `python` on PATH;
-it runs `pc/setup-plane.ps1` against `test/fake-plane.py`, never a real Plane).
+PC helpers: `pwsh -File test/pc.tests.ps1` and `pwsh -File test/worker.tests.ps1`
+(both need `python` on PATH; they run against `test/fake-plane.py` and
+`test/fake-n8n.py`, never a real Plane, queue or scheduled task).
 
 ## Observability
 

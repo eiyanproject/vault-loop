@@ -50,6 +50,8 @@ GitHub is **polled**, never a webhook: GitHub's servers can't reach the LAN.
 | Syncthing API key | CT 107's Syncthing: *Actions → Settings → General*. Copied into n8n credential **"Syncthing CT 107"** | n8n's Syncthing poll, header `X-API-Key` | Passed to setup once as `SYNCTHING_API_KEY` |
 | Plane admin credentials | Plane CT: `~/plane.creds` (written by the community script) | You, for `/god-mode/` | |
 | Plane personal API token (setup) | Created under **your** Plane account (*Profile settings → API tokens*). Never stored: `$env:PLANE_API_TOKEN` or a hidden prompt, for one run | `pc/setup-plane.ps1` (Phase 1) | Delete it in Plane after setup if you like |
+| Worker token, PC copy | `~\.vault-loop\worker-token` on the PC, written by `pc/worker.ps1 -Install` from a hidden prompt | `pc/worker.ps1` (`X-Worker-Token`) | Same value as the n8n host's file |
+| Plane bot token, PC copy | `~\.vault-loop\plane-token` on the PC, written by `pc/worker.ps1 -Install` from a hidden prompt | `pc/worker.ps1` (`X-Api-Key`) | The bot must be a member of every project: `setup-plane.ps1 -Member` |
 | Plane bot account API token | Created under the bot account in Plane (Phase 1) | PC worker (Phase 3) | Bot is a member of the loop's workspace only |
 | Plane webhook secret | Shown by Plane when the webhook is created | Not used yet | Kept for when signature checks are added |
 | Vault backup deploy key | CT 107: `/var/lib/vault-backup/id_ed25519`; the public half is a deploy key on the private vault repo | `vault-backup` timer, push over SSH to GitHub | Write access to that one repo only |
