@@ -569,6 +569,8 @@ function Complete-Builds() {
       if ($names["$($b.Plan.state)"] -notin 'Approved', 'In review') { continue }
       $all = @($b.Modules | ForEach-Object { $_.Items })
       if (-not $all.Count -or @($all | Where-Object { $names["$($_.state)"] -ne 'Done' }).Count) { continue }
+      # The Gate itself must exist and be Done, even if it is not (any longer) a Module item.
+      if (-not $b.Gate -or $names["$($b.Gate.state)"] -ne 'Done') { continue }
       $ident = "$($b.Proj.identifier)"; $key = "$ident-$($b.Plan.sequence_id)"
       $name = ("$($b.Plan.name)" -replace '^Build plan:\s*', '')
       Set-ItemState $b.Proj $b.Plan 'Done'

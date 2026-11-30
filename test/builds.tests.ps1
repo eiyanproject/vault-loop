@@ -494,6 +494,12 @@ kept
   $al = @(Complete-Builds)
   Check "complete: Gate still Needs you -> not finished" ($al.Count -eq 0 -and (NbState 1) -eq 'In review' -and
     (Note 'Wishlist/News.md') -notmatch 'build finished')
+  # The Gate renamed (so Get-Build finds none): all Module items Done is not enough.
+  SetAll 'Done' 'Done' 'Done' 'Done' 'Done'
+  $gp = Proj 'NB'; $gi = NbItem 6
+  Api5 PATCH "/projects/$($gp.id)/issues/$($gi.id)/" @{ name = 'Deploy done' } | Out-Null
+  Check "complete: Gate missing (renamed) -> not finished" (@(Complete-Builds).Count -eq 0 -and (NbState 1) -eq 'In review')
+  Api5 PATCH "/projects/$($gp.id)/issues/$($gi.id)/" @{ name = 'Deploy + Release gate' } | Out-Null
   SetAll 'Done' 'Done' 'Done' 'Done' 'Done'
   $al = @(Complete-Builds)
   $nn = Note 'Wishlist/News.md'
