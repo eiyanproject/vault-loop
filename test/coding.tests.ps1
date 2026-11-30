@@ -341,6 +341,10 @@ Alerts go to the phone.
 "@ -replace "`r`n", "`n"), [System.Text.UTF8Encoding]::new($false))
   [System.IO.File]::WriteAllText((Join-Path $script:stdDir 'Release gate.md'), "---`ntags: [requirements, checklist, release]`n---`n# Release gate`n- [ ] backups tested`n", [System.Text.UTF8Encoding]::new($false))
   [System.IO.File]::WriteAllText((Join-Path $script:stdDir 'Notes.md'), "---`ntags: [misc]`n---`n# Not a checklist`n", [System.Text.UTF8Encoding]::new($false))
+  $u8 = [System.Text.UTF8Encoding]::new($false)
+  [System.IO.File]::WriteAllText((Join-Path $script:stdDir 'Test viewpoints.md'), "---`ntags:`n  - requirements`n  - checklist`n---`n# Test viewpoints`n", $u8)
+  [System.IO.File]::WriteAllText((Join-Path $script:stdDir 'Scalar list.md'), "---`ntags: checklist`n---`n# Scalar`n", $u8)
+  [System.IO.File]::WriteAllText((Join-Path $script:stdDir 'Block other.md'), "---`ntags:`n  - misc`n  - other`n---`n# Not a checklist`n", $u8)
   [System.IO.File]::WriteAllText((Join-Path $script:stdDir 'Systems\alpha.md'), "# alpha graded report`n", [System.Text.UTF8Encoding]::new($false))
   Set-Config 10
   # Older jobs may still be queued: run until the item's own job is handled.
@@ -355,7 +359,8 @@ Alerts go to the phone.
   $sp = Get-Content -Raw (Join-Path $sd.FullName 'prompt.md')
   Check "standards: mounted read-only at /standards" ($sCalls.mounts -contains '/standards' -and @($sCalls.ro) -contains '/standards')
   Check "standards: prompt has OBS-01 and its text" ($sp -match 'OBS-01 Metrics' -and $sp -match 'Every service exposes /metrics' -and $sp -notmatch 'OBS-02')
-  Check "standards: prompt lists Release gate.md as a checklist" ($sp -match 'Release gate\.md' -and $sp -notmatch 'Notes\.md')
+  Check "standards: prompt lists Release gate.md as a checklist" ($sp -match 'Release gate\.md' -and $sp -notmatch 'Notes\.md' -and $sp -notmatch 'Block other')
+  Check "standards: block-list and scalar tags are checklists too" ($sp -match 'Test viewpoints\.md' -and $sp -match 'Scalar list\.md')
   Check "standards: prompt names the system's graded report" ($sp -match '/standards/Systems/alpha\.md')
   Check "standards: prompt asks for a Requirements section in the summary" ($sp -match '(?m)Requirements' -and $sp -match 'result\.md' -and $sp -match 'met' -and $sp -match 'touched')
   # no Requirements: line: checklists and report, no requirement list

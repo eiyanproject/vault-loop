@@ -32,9 +32,20 @@ function Get-Checklists([string]$standardsDir) {
   $found = foreach ($f in Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.md') {
     $text = [System.IO.File]::ReadAllText($f.FullName)
     if ($text -notmatch '(?s)\A---\r?\n(.*?)\r?\n---') { continue }
-    $tags = $null
+    # tags as inline list, scalar, or Obsidian's block list ("tags:" then "  - x")
+    $tags = @(); $inBlock = $false
     foreach ($ln in ($Matches[1] -split "`r?`n")) {
-      if ($ln -match '^tags:\s*\[(.*)\]\s*$') { $tags = @($Matches[1] -split ',' | ForEach-Object { $_.Trim().Trim("'", '"') }); break }
+      if ($inBlock) {
+        if ($ln -match '^\s*-\s*(.*?)\s*$') { $tags += $Matches[1].Trim("'", '"'); continue }
+        $inBlock = $false
+      }
+      if ($ln -match '^tags:\s*(.*?)\s*$') {
+        $v = $Matches[1]
+        if ($v -eq '') { $inBlock = $true }
+        elseif ($v -match '^\[(.*)\]$') { $tags = @($Matches[1] -split ',' | ForEach-Object { $_.Trim().Trim("'", '"') }) }
+        else { $tags = @($v -split ',' | ForEach-Object { $_.Trim().Trim("'", '"') }) }
+        if (-not $inBlock) { break }
+      }
     }
     if ($tags -contains 'checklist') { $f.FullName.Substring($root.Length).Replace([string][char]92, '/').TrimStart('/') }
   }
