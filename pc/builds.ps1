@@ -361,6 +361,13 @@ function Get-Build($proj) {
   }
 }
 
+# True when a project holds a build-plan item (a cheaper check than Get-Build).
+function Test-BuildProject($proj) {
+  $id = @(Get-All "/projects/$($proj.id)/labels/" | Where-Object { $_.name -eq 'build-plan' } | ForEach-Object { "$($_.id)" })
+  if (-not $id.Count) { return $false }
+  return [bool](@(Get-All "/projects/$($proj.id)/issues/" | Where-Object { @($_.labels | ForEach-Object { "$_" }) -contains $id[0] }).Count)
+}
+
 # An Approved Build plan: create the repo (once), then In review. $f is Find-PlaneItem's result.
 # The create-repo step holds the GitHub token only; "ours" is a bot comment on the Build plan.
 function Invoke-BuildStart($job, $f) {

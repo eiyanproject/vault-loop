@@ -762,11 +762,6 @@ esac
     if (-not $claudeToken) { throw "no claude-token in $ConfigDir - run worker.ps1 -Install ... -Apply (it asks for it)" }
     if (-not $ghToken) { throw "no GitHub token: put one in $ConfigDir\github-token or sign in with gh" }
 
-    # A build item (in one of its project's Modules) gets the build's context and may
-    # auto-merge; an item with no Module is an ordinary item.
-    $build = Get-Build $proj
-    if (-not (Get-BuildModule $build $item)) { $build = $null }
-
     $repo = $row.Repos[0]
     $slug = (($item.name.ToLower() -replace '[^a-z0-9]+', '-').Trim('-'))
     if ($slug.Length -gt 40) { $slug = $slug.Substring(0, 40).Trim('-') }
@@ -784,6 +779,20 @@ esac
     $vol = "vault-loop-job-$($job.id)"
     & $docker volume create $vol | Out-Null
     try {
+      # A build item (in one of its project's Modules) gets the build's context and may
+      # auto-merge; an item with no Module is an ordinary item. If the build can't be read,
+      # a build project's item takes the Needs-you path below; in a project with no Build
+      # plan the item is ordinary.
+      $build = $null
+      try { $build = Get-Build $proj }
+      catch {
+        $buildErr = $_
+        $isBuild = try { Test-BuildProject $proj } catch { $true }
+        if ($isBuild) { throw $buildErr }
+        Log "  (could not read the build of $($proj.identifier), which has no Build plan, so $key is an ordinary item: $($buildErr.Exception.Message))"
+      }
+      if (-not (Get-BuildModule $build $item)) { $build = $null }
+
       $vaultDir = if ($row.Vault) { Join-Path $vaultsRoot $row.Vault } else { $null }
       $desc = ConvertFrom-Html "$($item.description_html)"
       $standards = if ($cfg.standards -and (Test-Path -LiteralPath $cfg.standards -PathType Container)) { $cfg.standards } else { $null }
@@ -804,12 +813,12 @@ $standardsText$buildText
 # Rules
 
 1. First read the repository's CLAUDE.md and its README or handover docs, and follow them.
-2. Do only this work item. Ideas outside it go under "Follow-ups" in /job/result.md, not into the code.
+2. Do only this work item. $(if ($build) { 'Ideas outside it go in /job/proposed.json (see Scope above), not into the code or /job/result.md.' } else { 'Ideas outside it go under "Follow-ups" in /job/result.md, not into the code.' })
 3. Run the repository's tests that can run here (there is no Docker inside this container). Say which ran, and which could not and why.
 4. Commit your work on the current branch with clear messages. Never push, never switch branches, never touch other repositories.
 5. Never print, log or commit a secret or the contents of an environment variable.
 6. $(if ($vaultDir) { 'Read /vault to orient. After the change, correct the notes in /vault that the change made wrong. Do not add new notes. List every note you edited.' } else { 'There is no vault for this system.' })
-7. Finish by writing /job/result.md: a short summary for the pull request - what changed and why, tests run, vault notes edited, follow-ups.
+7. Finish by writing /job/result.md: a short summary for the pull request - what changed and why, tests run, vault notes edited$(if (-not $build) { ', follow-ups' }).
 8. If the item is unclear, too big for one change, or blocked: do not guess. Commit nothing, and write /job/result.md starting with the line "NEEDS YOU:" followed by your question.
 "@
 

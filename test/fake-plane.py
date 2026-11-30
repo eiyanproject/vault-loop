@@ -38,6 +38,11 @@ DENY = {"create": False}
 # POST /_fail_module_issues {"on": true}: adding items to a module answers 500, so a
 # plan fails part-way, after its project was made.
 FAIL = {"module_issues": False}
+# POST /_fail_get {"match": "<substring>", "times": n}: the next n GETs whose path contains
+# the substring answer 500 (a Plane hiccup on one read).
+FAIL_GET = {"match": None, "times": 0}
+# Every API request (authenticated paths), for tests that bound a run's Plane load.
+REQS = {"n": 0}
 # Plane 1.5.0 Project.FORBIDDEN_IDENTIFIER_CHARS_PATTERN, checked on name and identifier
 FORBIDDEN = r"^.*[&+,:;$^}{*=?@#|'<>.()%!-].*$"
 
@@ -104,10 +109,18 @@ class H(BaseHTTPRequestHandler):
         if path == "/_fail_module_issues" and method == "POST":
             FAIL["module_issues"] = bool(self.body().get("on"))
             return self.send(200, FAIL)
+        if path == "/_fail_get" and method == "POST":
+            b = self.body()
+            FAIL_GET["match"], FAIL_GET["times"] = b.get("match"), int(b.get("times", 1))
+            return self.send(200, FAIL_GET)
         if path == "/_count":
-            return self.send(200, {"writes": WRITES["n"], "limited": RATE["limited"]})
+            return self.send(200, {"writes": WRITES["n"], "limited": RATE["limited"], "requests": REQS["n"]})
         if self.headers.get("X-Api-Key") != TOKEN:
             return self.send(401, {"detail": "Authentication credentials were not provided."})
+        REQS["n"] += 1
+        if method == "GET" and FAIL_GET["times"] > 0 and FAIL_GET["match"] and FAIL_GET["match"] in self.path:
+            FAIL_GET["times"] -= 1
+            return self.send(500, {"error": "Internal Server Error"})
         if LIMIT:
             now = time.monotonic()
             HITS[:] = [t for t in HITS if t > now - WINDOW]

@@ -375,6 +375,8 @@ kept
   Check "build item: prompt has module goal, summary, answered decisions" (
     $pr2 -match 'One keyword from one source\.' -and $pr2 -match 'A keyword news magazine\.' -and $pr2 -match 'What is it called\?' -and
     $pr2 -match 'Go with Digest & ship' -and $pr2 -match '/job/proposed\.json' -and $pr2 -match '/standards' -and $pr2 -match 'Work item NB-2')
+  Check "build item: prompt rule 2 sends ideas to /job/proposed.json, not Follow-ups in result.md" (
+    $pr2 -match '(?m)^2\. Do only this work item\. Ideas outside it go in /job/proposed\.json' -and $pr2 -notmatch 'follow-ups')
   $newItems = @((Proj 'NB').issues | Where-Object { [int]$_.sequence_id -gt $issuesBefore })
   $pst = @{}; foreach ($x in (Proj 'NB').states) { $pst[$x.id] = $x.name }
   Check "build item: proposed.json -> Proposed items without a module" (
@@ -446,7 +448,7 @@ kept
   $mergesBefore = @(Merges7).Count; $issuesBefore = @((Proj 'NB').issues).Count
   $out = Code7 $seqE 'ok' '[{"name": "Should not appear", "description": "x"}]'
   Check "item without a Module in a build project: no build section, no auto-merge, no proposed items" ((NbState $seqE) -eq 'In review' -and
-    @(Merges7).Count -eq $mergesBefore -and (Prompt7 $seqE) -notmatch 'proposed\.json' -and (Prompt7 $seqE) -match "Work item NB-$seqE" -and
+    @(Merges7).Count -eq $mergesBefore -and (Prompt7 $seqE) -notmatch 'proposed\.json' -and (Prompt7 $seqE) -match "Work item NB-$seqE" -and (Prompt7 $seqE) -match 'under "Follow-ups"' -and
     @((Proj 'NB').issues).Count -eq $issuesBefore)
 
   # F (Review Focus 3): the owner deletes the auto-merge comment -> the next PR waits In review.
@@ -476,6 +478,28 @@ kept
   $out = RunWorker 'nochecks'
   Check "owner's own Merge with an empty rollup -> merged as before (no AUTO)" ((NbState 4) -eq 'Done' -and (Merges7)[-1].auto -eq '' -and
     (Merges7)[-1].scenario -eq 'nochecks')
+
+  # H: reading the build fails (Plane 500 once). A build item takes the Needs-you path, no
+  # container; an item of a project without a Build plan runs as an ordinary item.
+  function FailGet([string]$match, [int]$times = 1) {
+    Invoke-RestMethod -Method Post "$($plane.Url)/_fail_get" -ContentType 'application/json' -Body (@{ match = $match; times = $times } | ConvertTo-Json) | Out-Null
+  }
+  $s = StateJson; $s.lastPlanDay = (Get-Date).ToString('yyyy-MM-dd'); PutState $s   # no planner run reads Plane first
+  $fetches = @(Calls | Where-Object step -eq 'fetch').Count
+  FailGet "/projects/$((Proj 'NB').id)/modules/"
+  $out = Code7 2 'ok' $null
+  Check "Get-Build fails for a build item -> Needs you (coding run failed), alert, no container" ((NbState 2) -eq 'Needs you' -and
+    (NbComments 2) -match 'vault-loop: the coding run failed: .*HTTP 500' -and (CodeJob 2).status -eq 'failed' -and
+    @(Calls | Where-Object step -eq 'fetch').Count -eq $fetches -and (Alerts 'Coding failed: NB-2').Count -eq 1)
+  $alp = Proj 'ALP'
+  $ai = Api5 POST "/projects/$($alp.id)/issues/" @{ name = 'Alpha tweak'; state = @($alp.states | Where-Object name -eq 'Approved')[0].id }
+  Enq 'plane-item' $ai.id
+  FailGet "/projects/$($alp.id)/labels/"
+  $env:FAKE_PR_URL = 'https://github.com/o/alpha/pull/9'
+  $out = RunWorker 'ok'
+  $ast2 = @($alp.states | Where-Object id -eq @((Proj 'ALP').issues | Where-Object id -eq $ai.id)[0].state)[0].name
+  Check "Get-Build fails for a project without a Build plan -> ordinary item, logged" ($ast2 -eq 'In review' -and
+    $out -match 'could not read the build of ALP' -and @(Jobs | Where-Object ref -eq $ai.id)[0].status -eq 'done')
 
   # --- Phase 5 task 8: the chain and build completion --------------------------------------
   # The worker's own helpers (inside its try block) are pulled out of worker.ps1 by AST so
