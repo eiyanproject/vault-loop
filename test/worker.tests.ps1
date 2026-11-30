@@ -119,7 +119,8 @@ somewhere
   Write-Note 'Housekeeping/Not ready.md' "---`ntype: housekeeping`nstatus: open`nsystems: [alpha]`n---`n# Not yet`n"
   Write-Note 'Improvements/No system.md' "---`ntype: improvement`nstatus: ready`nsystems: []`n---`n# Which one`n"
   Write-Note 'Errors/Unknown.md' "---`ntype: error`nstatus: ready`nsystems: [gamma]`n---`n# Gamma is down`n"
-  Write-Note 'Wishlist/New thing.md' "---`ntype: idea`nstatus: ready`nsystems: [newsys]`n---`n# Build newsys`n"
+  # Two new systems in one idea: needs you (one new system becomes a roadmap: builds.tests.ps1).
+  Write-Note 'Wishlist/New thing.md' "---`ntype: idea`nstatus: ready`nsystems: [newsys, othersys]`n---`n# Build newsys`n"
   Write-Note 'Improvements/Improvements.md' "---`nstatus: ready`n---`n# Improvements`n"
   Write-Note 'Discussions/Talk.md' "---`ntype: discussion`nstatus: ready`n---`n# Talk`n"
   Write-Note 'Housekeeping/Crlf.md' "---`ntype: housekeeping`nstatus: ready`npriority: nice`nsystems:`n  - beta`n---`n# Windows line endings`n`nBody.`n" -Crlf
@@ -168,7 +169,7 @@ somewhere
   $n = Note 'Errors/Unknown.md'
   Check "unknown system: needs you, names it" ($n -match '(?m)^status: open$' -and $n -match 'not in the registry: gamma')
   $n = Note 'Wishlist/New thing.md'
-  Check "idea for a new system: back to idea, waits for Phase 5" ($n -match '(?m)^status: idea$' -and $n -match 'waits for Phase 5')
+  Check "idea for two new systems: needs you, names them" ($n -match '(?m)^status: open$' -and $n -match 'not in the registry: newsys, othersys')
   Check "folder index note is skipped" ($byRef['Improvements/Improvements.md'].detail -match 'folder index note')
   Check "a note outside the ticket folders is skipped" ($byRef['Discussions/Talk.md'].detail -match 'not a ticket folder' -and (Note 'Discussions/Talk.md') -match 'status: ready')
   Check "a path with .. is refused" ($byRef['Improvements/../Systems.md'].status -eq 'failed' -and $byRef['Improvements/../Systems.md'].detail -match 'refused path')

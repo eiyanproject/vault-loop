@@ -32,6 +32,9 @@ STORE = {"projects": []}   # each project: {id, name, identifier, states, labels
 MEMBERS = [{"id": "u-owner", "email": "owner@example.test", "display_name": "owner"},
            {"id": "u-bot", "email": "bot@example.test", "display_name": "loop-bot"}]
 WRITES = {"n": 0}
+# POST /_deny_project_create {"on": true}: creating a project answers 403, like a
+# bot account that may not create projects.
+DENY = {"create": False}
 # Plane 1.5.0 Project.FORBIDDEN_IDENTIFIER_CHARS_PATTERN, checked on name and identifier
 FORBIDDEN = r"^.*[&+,:;$^}{*=?@#|'<>.()%!-].*$"
 
@@ -83,6 +86,9 @@ class H(BaseHTTPRequestHandler):
                      "created_by": b.get("created_by", ACTOR)}
             item.setdefault("comments", []).append(entry)
             return self.send(201, entry)
+        if path == "/_deny_project_create" and method == "POST":
+            DENY["create"] = bool(self.body().get("on"))
+            return self.send(200, DENY)
         if path == "/_count":
             return self.send(200, {"writes": WRITES["n"], "limited": RATE["limited"]})
         if self.headers.get("X-Api-Key") != TOKEN:
@@ -116,6 +122,8 @@ class H(BaseHTTPRequestHandler):
             if method == "GET":
                 return self.send(200, page([public(p) for p in STORE["projects"]]))
             if method == "POST":
+                if DENY["create"]:
+                    return self.send(403, {"error": "You don't have the required permissions."})
                 b = self.body()
                 ident = b.get("identifier", "").upper()
                 if re.match(FORBIDDEN, b.get("name", "")):

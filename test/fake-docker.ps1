@@ -7,6 +7,8 @@
 #                              | slow (runs until `kill <name>`, 30 s at most)
 #   $env:FAKE_FETCH_FAIL       set: the "fetch" step fails like a clone of a missing repo
 #   $env:FAKE_MERGE            what the "merge" step does (see below)
+#   $env:FAKE_PLAN             the "plan" step copies this roadmap file to /job/roadmap.json
+#                              (and keeps /job/prompt.md and /job/idea.md in last-plan\)
 #
 # calls.log gets one JSON line per call: the step, the -e names (never values),
 # the mounts (ro: the ones mounted read-only), and whether any argument contained a secret's value.
@@ -111,6 +113,14 @@ switch ($step) {
       'closed'   { Write-Output 'the PR was closed without merging'; exit 7 }
       default    { Write-Output "HTTP 502: bad gateway`nsecond line of the error`n  third line"; exit 1 }
     }
+  }
+  'plan' {
+    $keep = Join-Path $root 'last-plan'
+    New-Item -ItemType Directory -Force -Path $keep | Out-Null
+    foreach ($f in 'prompt.md', 'idea.md') { if (Test-Path (HostPath "/job/$f")) { Copy-Item (HostPath "/job/$f") (Join-Path $keep $f) -Force } }
+    if ($env:FAKE_PLAN) { Copy-Item $env:FAKE_PLAN (HostPath '/job/roadmap.json') -Force }
+    Put '/job/claude.json' (@{ type = 'result'; subtype = 'success'; is_error = $false; result = 'planned'; session_id = 'sess-plan' } | ConvertTo-Json)
+    exit 0
   }
   'publish' {
     if ((Get-Content -Raw (HostPath '/work/commits')).Trim() -eq '0') { exit 3 }

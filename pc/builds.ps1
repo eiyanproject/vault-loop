@@ -1,0 +1,301 @@
+# Phase 5 builds (docs/superpowers/specs/2026-11-30-p5-builds-and-planner-design.md).
+# Dot-sourced by worker.ps1; uses its $cfg, Invoke-Agent, Update-Note, Get-State ...
+#
+# The plan step: a ready idea note for one system not in the registry becomes a
+# Plane roadmap. One container with the Claude token only reads the note (and the
+# plan vault named by its plan:) and writes /job/roadmap.json; the worker checks it
+# and creates the project, Modules, items, Build plan, decisions and the Deploy +
+# Release gate with the bot's Plane token.
+
+$MaxRoadmapItems = 60
+
+# $null when the roadmap (from roadmap.json) can be created, else why not.
+function Test-Roadmap($rm) {
+  if (-not $rm -or $rm -isnot [psobject]) { return 'roadmap.json is not a JSON object' }
+  $text = { param($o, [string]$k) $o -and ($o.PSObject.Properties.Name -contains $k) -and "$($o.$k)".Trim() -ne '' }
+  $list = { param($o, [string]$k) $o -and ($o.PSObject.Properties.Name -contains $k) -and ($null -eq $o.$k -or $o.$k -is [array]) }
+  if (-not (& $text $rm 'name')) { return 'it has no name' }
+  if ("$($rm.identifier)" -cnotmatch '^[A-Z][A-Z0-9]{1,9}$') { return "identifier '$($rm.identifier)' must be 2-10 capital letters and digits, starting with a letter" }
+  if ("$($rm.repo)" -notmatch '^[\w.-]+/[\w.-]+$') { return "repo '$($rm.repo)' is not owner/name" }
+  if ("$($rm.visibility)" -notin 'public', 'private') { return "visibility '$($rm.visibility)' must be public or private" }
+  $mods = @($rm.modules | Where-Object { $null -ne $_ })
+  if (-not $mods.Count) { return 'it has no modules' }
+  $total = 0
+  for ($m = 0; $m -lt $mods.Count; $m++) {
+    $mod = $mods[$m]; $n = $m + 1
+    foreach ($k in 'name', 'goal') { if (-not (& $text $mod $k)) { return "module $n has no $k" } }
+    $items = @($mod.items | Where-Object { $null -ne $_ })
+    if (-not $items.Count) { return "module $n has no items" }
+    for ($i = 0; $i -lt $items.Count; $i++) {
+      foreach ($k in 'name', 'description') { if (-not (& $text $items[$i] $k)) { return "module $n item $($i + 1) has no $k" } }
+      if (-not (& $list $items[$i] 'requirements')) { return "module $n item $($i + 1) has no requirements list" }
+    }
+    $total += $items.Count
+  }
+  if ($total -gt $MaxRoadmapItems) { return "$total items (at most $MaxRoadmapItems)" }
+  if ($rm.PSObject.Properties.Name -contains 'decisions' -and $null -ne $rm.decisions -and $rm.decisions -isnot [array]) { return 'decisions is not a list' }
+  $d = 0
+  foreach ($dec in @($rm.decisions | Where-Object { $null -ne $_ })) {
+    $d++
+    if (-not (& $text $dec 'name')) { return "decision $d has no name" }
+    $b = 0
+    if (-not [int]::TryParse("$($dec.blocks_module)", [ref]$b) -or $b -lt 1 -or $b -gt $mods.Count) {
+      return "decision $d blocks module '$($dec.blocks_module)', not a module number (1-$($mods.Count))"
+    }
+  }
+  if (-not (& $list $rm 'not_covered')) { return 'it has no not_covered list' }
+  if (@(Get-All '/projects/') | Where-Object { $_.identifier -eq $rm.identifier }) { return "identifier $($rm.identifier) is already taken in Plane" }
+  return $null
+}
+
+# A note's markdown (frontmatter dropped) as simple HTML paragraphs.
+function ConvertTo-HtmlParas([string]$md) {
+  $md = $md -replace "`r", ''
+  if ($md -match '(?s)\A---\n.*?\n---\n') { $md = $md.Substring($Matches[0].Length) }
+  return ((($md.Trim()) -split "`n\s*`n") | Where-Object { $_.Trim() } |
+    ForEach-Object { '<p>' + ((ConvertTo-Html $_.Trim()) -replace "`n", '<br>') + '</p>' }) -join ''
+}
+
+function Invoke-PlanBuild([string]$ref, $note, [string]$full) {
+  $base = [System.IO.Path]::GetFileNameWithoutExtension($ref)
+  $system = "$(@($note.Fm['systems'])[0])"
+  $needsYou = {
+    param([string]$why, [string]$status)
+    Update-Note $full $note @{ status = 'open' } "needs you: $why"
+    return @{ status = $(if ($status) { $status } else { 'done' }); detail = "${ref}: needs you - $why"
+              alert = @{ title = "Needs you: $base"; msg = "$why ($ref)"; priority = 'high'; tags = 'raising_hand' } }
+  }
+
+  # The plan vault: a folder next to the inbox vault, like the registry's Vault column.
+  $planName = "$($note.Fm['plan'])".Trim()
+  $planDir = $null
+  if ($planName) {
+    if ($planName -match '(^|[\\/])\.\.([\\/]|$)' -or [System.IO.Path]::IsPathRooted($planName)) { return & $needsYou "plan folder $planName must be a folder next to the inbox vault" }
+    $planDir = Join-Path $vaultsRoot $planName
+    if (-not (Test-Path -LiteralPath $planDir -PathType Container)) { return & $needsYou "plan folder $planName not found" }
+  }
+
+  # A plan is a coding job: the daily cap, a usage-limit pause and one per run apply.
+  # Waiting leaves the note ready, so the next scan tries again.
+  $block = if ($script:codedThisRun) { 'one coding job per run' } else { Get-CodingBlock }
+  if ($block) { return @{ status = 'done'; detail = "${ref}: new system plan waits: $block" } }
+  $claudeToken = Get-Secret 'claude-token' $null
+  if (-not $claudeToken) { throw "no claude-token in $ConfigDir - run worker.ps1 -Install ... -Apply (it asks for it)" }
+  $s = Get-State
+  $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  $s.codingStarts = @(@($s.codingStarts | Where-Object { [long]$_ -ge $now - 7 * 86400 }) + $now)
+  Save-State $s
+  $script:codedThisRun = $true
+
+  $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+  $jobDir = Join-Path $jobsDir "plan-$system-$stamp"
+  $sessDir = Join-Path $sessionsDir "plan-$system-$stamp"
+  New-Item -ItemType Directory -Force -Path $jobDir, $sessDir | Out-Null
+  try {
+    Copy-Item -LiteralPath $full (Join-Path $jobDir 'idea.md')
+    $standards = if ($cfg.standards -and (Test-Path -LiteralPath $cfg.standards -PathType Container)) { $cfg.standards } else { $null }
+    $reg = @(Read-Registry $registryPath)
+    $owner = @($reg | ForEach-Object { $_.Repos } | ForEach-Object { ($_ -split '/')[0] } | Group-Object | Sort-Object Count -Descending | Select-Object -First 1 -ExpandProperty Name)
+    $repoRule = if ($note.Fm['repo']) { "``$($note.Fm['repo'])`` (the note's repo:)" }
+                elseif ($owner) { "the one the plan names, else ``$($owner[0])/$system``" } else { "the one the plan names, else ``<owner>/$system``" }
+    $visRule = if ($note.Fm['visibility']) { "``$($note.Fm['visibility'])`` (the note's visibility:)" } else { '`private`, unless the plan says public' }
+    $stdText = if ($standards) {
+      $lists = @(Get-Checklists $standards | ForEach-Object { "- /standards/$_" })
+      @"
+# Standards
+
+The owner's requirements vault is mounted read-only at /standards: Requirements.md (each requirement
+with an ID, a priority, when it applies and what counts as evidence), Systems/ (graded checks) and
+these checklists:
+$($lists -join "`n")
+
+- Work out which requirements apply to this system, from their "applies" rules and the plan.
+- The roadmap must cover every applicable **Core** requirement. Give each item the IDs it satisfies
+  in its "requirements" list. A Core requirement no item covers becomes an item, or a decision when
+  the owner must choose (for example where backups go).
+- What code can't deliver (deployment, monitoring registration in another repo, the Access hostname)
+  is prepared in this repo (scripts, /healthz, runbook); the worker adds a last "Deploy + Release gate"
+  item for the owner, so do not add one yourself.
+- List any applicable requirement the roadmap leaves out in "not_covered", with why.
+"@
+    } else { "# Standards`n`nNo standards vault is configured: leave every ""requirements"" list and ""not_covered"" empty.`n" }
+
+    Write-Utf8 (Join-Path $jobDir 'prompt.md') @"
+You are the vault-loop planner, working unattended. Nobody will answer questions during this run.
+
+# The idea
+
+/job/idea.md is the owner's idea note for a new system, ``$system``. $(if ($planDir) { "Its plan vault is mounted read-only at /vault: read Roadmap.md first, then the other notes. They are the source of the roadmap." } else { 'There is no plan vault: plan from the idea note alone.' })
+
+# What to write
+
+Write /job/roadmap.json and nothing else:
+
+``````json
+{ "name": "News Bulletin", "identifier": "NB", "summary": "what the system is and does, 2-4 sentences",
+  "repo": "owner/name", "visibility": "private",
+  "modules": [ { "name": "Phase 1 - one keyword, one source", "goal": "what works when this module is done",
+                 "items": [ { "name": "short imperative title", "description": "what to build, enough for one pull request",
+                              "acceptance": ["a check that shows it works"], "requirements": ["OBS-01"] } ] } ],
+  "decisions": [ { "name": "Pick the name", "question": "...", "options": ["..."], "blocks_module": 1 } ],
+  "not_covered": [ { "id": "BAK-01", "why": "..." } ] }
+``````
+
+- name: the system's name. identifier: 2-10 capital letters and digits, starting with a letter, short.
+- repo: $repoRule. visibility: $visRule.
+- modules: in build order; each module a phase that leaves something working. Items in order; each one
+  pull request's worth of work. At most $MaxRoadmapItems items in all.
+- decisions: only what the owner must choose; blocks_module is the number (1 = first) of the first
+  module that can't start until it is answered.
+
+$stdText
+# Rules
+
+1. Do not write code or touch anything outside /job.
+2. Never print or write a secret or the contents of an environment variable.
+3. If the idea is too unclear to plan, write no roadmap.json; write /job/result.md starting with the line
+   "NEEDS YOU:" followed by your question.
+"@
+
+    $mounts = @("${jobDir}:/job", "${sessDir}:/home/node/.claude")
+    if ($planDir) { $mounts += "${planDir}:/vault:ro" }
+    if ($standards) { $mounts += "${standards}:/standards:ro" }
+    $c = Invoke-Agent 'plan' $mounts @{ CLAUDE_CODE_OAUTH_TOKEN = $claudeToken } @'
+cd /job
+# 60 minutes at most: n8n marks a job failed after 2 hours without a report
+timeout 60m claude -p "$(cat /job/prompt.md)" --output-format json --dangerously-skip-permissions > /job/claude.json
+echo $? > /job/claude.exit
+exit 0
+'@
+    if ($c.Code -ne 0) { throw "plan step failed to start (exit $($c.Code)): $("$($c.Out)".Trim())" }
+    $cjPath = Join-Path $jobDir 'claude.json'
+    $cj = if (Test-Path $cjPath) { try { Get-Content -Raw $cjPath | ConvertFrom-Json } catch { $null } } else { $null }
+    $sid = if ($cj) { $cj.session_id } else { '' }
+    $claudeText = if ($cj) { "$($cj.result) $($cj.errors -join ' ')" } else { '' }
+    if (-not $cj -or $cj.is_error) {
+      if ($claudeText -match '(?i)limit') {
+        $until = Get-ResetTime $claudeText
+        $s = Get-State; $s.pausedUntil = ([DateTimeOffset]$until).ToUnixTimeSeconds(); Save-State $s
+        $msg = "Claude's usage limit was hit; coding paused until $($until.ToString('yyyy-MM-dd HH:mm')), then the plan is retried"
+        Update-Note $full $note @{} "plan for $system waits: $msg"
+        return @{ status = 'failed'; detail = "${ref}: $msg"; claude = $cj
+                  alert = @{ title = 'Coding paused: usage limit'; msg = $msg; priority = 'default'; tags = 'hourglass' } }
+      }
+      $err = if ($cj) { $claudeText.Trim() } else { 'no result from claude' }
+      return & $needsYou "the plan run failed: $err (session $sid)" 'failed'
+    }
+    $resPath = Join-Path $jobDir 'result.md'
+    $result = if (Test-Path $resPath) { (Get-Content -Raw $resPath).Trim() } else { '' }
+    if ($result -match '^NEEDS YOU:') { return & $needsYou "the planner asks: $(($result -replace '^NEEDS YOU:\s*', ''))" }
+    $rmPath = Join-Path $jobDir 'roadmap.json'
+    $rm = if (Test-Path $rmPath) { try { Get-Content -Raw $rmPath | ConvertFrom-Json } catch { $null } } else { $null }
+    if (-not $rm) { return & $needsYou "the plan run wrote no usable roadmap.json (session $sid)" }
+    $why = Test-Roadmap $rm
+    if ($why) { return & $needsYou "the roadmap is not usable: $why (session $sid)" }
+
+    # --- create it in Plane: everything was checked above; a failure from here on is
+    # reported, not rolled back (a retry then stops at "identifier taken").
+    $ident = "$($rm.identifier)"
+    try {
+      $projName = (("$($rm.name)" -replace '[&+,:;$^}{*=?@#|''<>.()%!\-]', ' ') -replace '\s+', ' ').Trim()
+      $proj = Invoke-Plane POST '/projects/' @{ name = $projName; identifier = $ident } -Allow 403, 409
+      if ($proj.PSObject.Properties.Name -contains 'HttpAllowed') {
+        if ($proj.HttpAllowed -eq 409) { return & $needsYou "identifier $ident was taken in Plane meanwhile" }
+        return & $needsYou ("Plane refused to create project $ident (HTTP 403): run pwsh -File pc\setup-plane.ps1 " +
+          "-Registry '$registryPath' -BaseUrl $($cfg.planeUrl) -Workspace $($cfg.workspace) -Apply with a token that may create " +
+          "projects (the bot account may not), then set this note back to ready")
+      }
+      $script:projects = $null
+      $pid_ = $proj.id
+      # Plane makes the creator a project member; make sure, since only members may add items.
+      $me = Get-Me
+      if (-not (@(Get-All "/projects/$pid_/project-members/") | Where-Object { $_.id -eq $me.id })) {
+        Invoke-Plane POST "/projects/$pid_/project-members/" @{ member = $me.id; role = 15 } | Out-Null
+      }
+      Initialize-LoopProject $pid_ | Out-Null
+      $states = @{}; foreach ($x in @(Get-All "/projects/$pid_/states/")) { $states[$x.name] = $x.id }
+      $labels = @{}; foreach ($x in @(Get-All "/projects/$pid_/labels/")) { $labels[$x.name] = $x.id }
+      $url = { param($seq) "$($cfg.planeWebUrl)/$($cfg.workspace)/browse/$ident-$seq/" }
+      $newItem = {
+        param([string]$name, [string]$html, [string]$state, [string[]]$labelNames, [string]$priority, [hashtable]$extra)
+        $b = @{ name = $name; description_html = $html; state = $states[$state]; labels = @($labelNames | ForEach-Object { $labels[$_] } | Where-Object { $_ })
+                priority = $(if ($priority) { $priority } else { 'none' }) }
+        if ($extra) { foreach ($k in $extra.Keys) { $b[$k] = $extra[$k] } }
+        Invoke-Plane POST "/projects/$pid_/issues/" $b
+      }
+      $h = { param([string]$t) ConvertTo-Html $t }
+
+      # The Build plan first, so it is <IDENT>-1; its full description once the rest exists.
+      $bp = & $newItem "Build plan: $($rm.name)" "<p>$(& $h $rm.summary)</p>" 'Proposed' @('build-plan') 'medium' @{ external_source = 'vault-loop'; external_id = "$ref#$system" }
+      $bpKey = "$ident-$($bp.sequence_id)"
+
+      $mods = @($rm.modules | Where-Object { $null -ne $_ })
+      $made = @()   # per module: @{ Id; Keys }
+      $nItems = 0
+      for ($m = 0; $m -lt $mods.Count; $m++) {
+        $mod = $mods[$m]
+        $pm = Invoke-Plane POST "/projects/$pid_/modules/" @{ name = "$($mod.name)"; description = "$($mod.goal)" }
+        $ids = @(); $keys = @()
+        foreach ($it in @($mod.items | Where-Object { $null -ne $_ })) {
+          $html = "<p>$(& $h $it.description)</p>"
+          $acc = @($it.acceptance | Where-Object { "$_".Trim() })
+          if ($acc.Count) { $html += '<p>Acceptance:</p><ul>' + (($acc | ForEach-Object { "<li>$(& $h $_)</li>" }) -join '') + '</ul>' }
+          $req = @($it.requirements | Where-Object { "$_".Trim() })
+          if ($req.Count) { $html += "<p>Requirements: $(& $h ($req -join ', '))</p>" }
+          $html += "<p>Module goal: $(& $h $mod.goal)</p>"
+          $r = & $newItem "$($it.name)" $html 'Proposed' @() $null $null
+          $ids += $r.id; $keys += "$ident-$($r.sequence_id) $($it.name)"; $nItems++
+        }
+        Invoke-Plane POST "/projects/$pid_/modules/$($pm.id)/module-issues/" @{ issues = $ids } | Out-Null
+        $made += @{ Id = $pm.id; Keys = $keys }
+      }
+
+      $decKeys = @()
+      foreach ($dec in @($rm.decisions | Where-Object { $null -ne $_ })) {
+        $html = "<p>$(& $h $dec.question)</p>"
+        $opts = @($dec.options | Where-Object { "$_".Trim() })
+        if ($opts.Count) { $html += '<p>Options:</p><ul>' + (($opts | ForEach-Object { "<li>$(& $h $_)</li>" }) -join '') + '</ul>' }
+        $html += "<p>Blocks module: $([int]$dec.blocks_module)</p><p>Answer in a comment, then move this item to Done.</p>"
+        $r = & $newItem "$($dec.name)" $html 'Needs you' @('decision') $null $null
+        $decKeys += "$ident-$($r.sequence_id) $($dec.name) (blocks module $([int]$dec.blocks_module))"
+      }
+
+      $gateFile = if ($standards) { Join-Path $standards 'Release gate.md' } else { $null }
+      $gateHtml = if ($gateFile -and (Test-Path -LiteralPath $gateFile)) { ConvertTo-HtmlParas ([System.IO.File]::ReadAllText($gateFile)) }
+                  else { '<p>Release gate: deploy the system, then check its backups and a tested restore, monitoring and alerts, and its hostname before moving this item to Done.</p>' }
+      $gate = & $newItem 'Deploy + Release gate' ('<p>Yours, never coded: deploy the system, go through this checklist, then move this item to Done.</p>' + $gateHtml) 'Needs you' @() $null $null
+      Invoke-Plane POST "/projects/$pid_/modules/$($made[-1].Id)/module-issues/" @{ issues = @($gate.id) } | Out-Null
+      $gateKey = "$ident-$($gate.sequence_id)"
+
+      $order = for ($m = 0; $m -lt $mods.Count; $m++) {
+        "<p>Module $($m + 1): $(& $h $mods[$m].name) - $(& $h $mods[$m].goal)</p><ul>" + (($made[$m].Keys | ForEach-Object { "<li>$(& $h $_)</li>" }) -join '') + '</ul>'
+      }
+      $nc = @($rm.not_covered | Where-Object { $null -ne $_ })
+      $bpHtml = "<p>$(& $h $rm.summary)</p>" +
+        "<p>Repo: $(& $h $rm.repo) ($(& $h $rm.visibility))</p>" +
+        "<h3>Order</h3>$($order -join '')<p>Last: $gateKey Deploy + Release gate (yours: deploy, tick the gate, move it to Done).</p>" +
+        '<h3>Decisions</h3>' + $(if ($decKeys.Count) { '<ul>' + (($decKeys | ForEach-Object { "<li>$(& $h $_)</li>" }) -join '') + '</ul>' } else { '<p>None.</p>' }) +
+        '<h3>Not covered</h3>' + $(if ($nc.Count) { '<ul>' + (($nc | ForEach-Object { "<li>$(& $h "$($_.id): $($_.why)")</li>" }) -join '') + '</ul>' } else { '<p>None.</p>' }) +
+        '<h3>To approve</h3><p>Move this item to Approved to start the build; comment <code>auto-merge</code> to let PRs merge themselves.</p>' +
+        "<p>From the inbox vault: <code>$(& $h $ref)</code></p>"
+      Invoke-Plane PATCH "/projects/$pid_/issues/$($bp.id)/" @{ description_html = $bpHtml } | Out-Null
+
+      Add-RegistryRow $registryPath @{ System = $system; Name = "$($rm.name)"; 'Plane project' = "``$ident``"; Repo = '-'
+                                       Vault = $(if ($planName) { $planName } else { '-' }) }
+      $bpUrl = & $url $bp.sequence_id
+      Update-Note $full $note @{ status = 'queued'; plane = "[$bpKey]" } "plan ready in Plane: [$bpKey]($bpUrl) - review the Build plan, then move it to Approved (session $sid)"
+      return @{ status = 'done'; detail = "${ref}: plan ready as $bpKey ($nItems items in $($mods.Count) modules, $($decKeys.Count) decisions; session $sid)"; claude = $cj
+                alert = @{ title = "Plan ready: $($rm.name)"; msg = "$nItems items in $($mods.Count) modules, $($decKeys.Count) decisions - review the Build plan"
+                           priority = 'default'; tags = 'clipboard'; click = $bpUrl } }
+    } catch {
+      $err = "$($_.Exception.Message)"
+      if ($err.Length -gt 1500) { $err = $err.Substring(0, 1500) + '...' }
+      try { Update-Note $full $note @{} "creating the plan in Plane failed part-way ($ident): $err" } catch { Log "  (could not update ${ref}: $($_.Exception.Message))" }
+      return @{ status = 'failed'; detail = "${ref}: creating the plan in Plane failed part-way ($ident): $err"
+                alert = @{ title = "Plan failed: $base"; msg = "Creating $ident in Plane failed part-way: $err"; priority = 'high'; tags = 'x' } }
+    }
+  } finally {
+    foreach ($fn in 'prompt.md', 'claude.json', 'roadmap.json', 'result.md') { $p = Join-Path $jobDir $fn; if (Test-Path $p) { Copy-Item $p $sessDir -Force } }
+    Remove-Item -Recurse -Force $jobDir -ErrorAction SilentlyContinue
+  }
+}

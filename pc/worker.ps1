@@ -12,9 +12,10 @@
                    work item per system in systems: (state Proposed), and the note
                    gets status: queued, plane: [...] and a line under "## Loop".
                    No system, or one missing from the registry: nothing is
-                   created; the note says why ("needs you") and goes back to open
-                   (an idea for a system that doesn't exist yet: back to idea,
-                   "waits for Phase 5").
+                   created; the note says why ("needs you") and goes back to open.
+                   An idea for one system that doesn't exist yet runs the plan
+                   step instead (pc\builds.ps1): its roadmap becomes a Plane
+                   project, and the note points at the Build plan item.
     scan           triage every ready note in the ticket folders.
     plane-item     an Approved Plane item: Claude Code makes the change in a
                    container and the worker opens a PR (never merges). At most
@@ -72,6 +73,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'loop-common.ps1')
 . (Join-Path $PSScriptRoot 'standards.ps1')
+. (Join-Path $PSScriptRoot 'builds.ps1')
 
 # The inbox vault's ticket folders (docs/PHASE1.md section 2). Same list as the n8n workflow.
 $LoopFolders = @('Errors', 'Improvements', 'Housekeeping', 'Wishlist')
@@ -309,12 +311,9 @@ try {
     $known = @($systems | ForEach-Object { $s = $_; $reg | Where-Object { $_.System -ieq $s } | Select-Object -First 1 } | Where-Object { $_ })
     $unknown = @($systems | Where-Object { $s = $_; -not ($reg | Where-Object { $_.System -ieq $s }) })
 
+    # An idea for one system not in the registry yet: the plan step makes its roadmap (pc\builds.ps1).
+    if ($type -eq 'idea' -and $systems.Count -eq 1 -and $unknown.Count -eq 1) { return Invoke-PlanBuild $ref $note $full }
     if (-not $systems.Count -or $unknown.Count) {
-      if ($type -eq 'idea' -and $known.Count -eq 0) {
-        $why = if ($systems.Count) { "new system ($($unknown -join ', ')): waits for Phase 5 (roadmaps)" } else { 'new system with no name in systems: - waits for Phase 5 (roadmaps)' }
-        Update-Note $full $note @{ status = 'idea' } $why
-        return @{ status = 'done'; detail = "${ref}: $why" }
-      }
       $why = if (-not $systems.Count) { 'needs you: systems: is empty - which system is this for?' } else { "needs you: not in the registry: $($unknown -join ', ')" }
       Update-Note $full $note @{ status = 'open' } $why
       return @{ status = 'done'; detail = "${ref}: $why"
