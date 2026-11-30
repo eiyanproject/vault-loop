@@ -273,8 +273,15 @@ kept
   Check "build: auto-merge off without the comment" ((Get-AutoMerge $np $bpi) -eq $false)
   Api5 POST "/projects/$($np.id)/issues/$($bpi.id)/comments/" @{ comment_html = '<p>vault-loop: auto-merge is off unless the owner comments it.</p>' } | Out-Null
   Check "build: bot's own comment saying auto-merge doesn't count" ((Get-AutoMerge $np $bpi) -eq $false)
-  Invoke-RestMethod -Method Post "$($plane.Url)/_comment" -ContentType 'application/json' -Body (@{ project = $np.id; issue = $bpi.id; comment_html = '<p>Please use Auto-Merge.</p>'; created_by = 'u-owner' } | ConvertTo-Json) | Out-Null
-  Check "build: auto-merge on with the owner's comment" ((Get-AutoMerge $np $bpi) -eq $true)
+  function OwnerSays([string]$html) {
+    Invoke-RestMethod -Method Post "$($plane.Url)/_comment" -ContentType 'application/json' -Body (@{ project = $np.id; issue = $bpi.id; comment_html = $html; created_by = 'u-owner' } | ConvertTo-Json) | Out-Null
+  }
+  OwnerSays '<p>Please use Auto-Merge.</p>'
+  Check "build: a comment that only mentions auto-merge doesn't turn it on" ((Get-AutoMerge $np $bpi) -eq $false)
+  OwnerSays '<p>no auto-merge</p>'
+  Check "build: 'no auto-merge' doesn't turn it on" ((Get-AutoMerge $np $bpi) -eq $false)
+  OwnerSays '<p>Looks good.<br>Auto-Merge </p>'
+  Check "build: auto-merge on with the owner's comment (a line of only auto-merge, any case)" ((Get-AutoMerge $np $bpi) -eq $true)
 
   $b = Get-Build $np
   Check "build: Get-Build shape - modules in order, items by sequence, decisions, gate, repo" (
@@ -423,6 +430,17 @@ kept
   Check "auto-merge on: failed checks -> Needs you" ((NbState 4) -eq 'Needs you' -and (NbComments 4) -match 'check\(s\) failed' -and
     -not (Pending).Contains($id4) -and (Alerts 'Needs you: NB-4').Count -eq 2)
 
+  # D2: the merge went through, but clearing its pendingMerges entry fails (state.json can't
+  # be written): the item is still Done, never Needs you.
+  SetNbState 4 'Merge'
+  $s = StateJson; $s.pendingMerges = @{ $id4 = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }; PutState $s
+  $mergesD2 = @(Merges7).Count
+  Set-ItemProperty -LiteralPath $statePath -Name IsReadOnly -Value $true
+  try { Enq 'plane-merge' $id4; $out = RunWorker 'ok' } finally { Set-ItemProperty -LiteralPath $statePath -Name IsReadOnly -Value $false }
+  Check "auto-merge: merged but the pending entry can't be cleared -> still Done, logged, no Needs you" ((NbState 4) -eq 'Done' -and
+    @(Merges7).Count -eq $mergesD2 + 1 -and $out -match 'could not clear the pending merge' -and (Alerts 'Needs you: NB-4').Count -eq 2)
+  $s = StateJson; $s.pendingMerges = @{}; PutState $s
+
   # E: an item with no Module in a build project is an ordinary item.
   $seqE = $issuesBefore   # the last proposed item
   $mergesBefore = @(Merges7).Count; $issuesBefore = @((Proj 'NB').issues).Count
@@ -437,6 +455,17 @@ kept
   $out = Code7 4 'ok' $null
   Check "auto-merge comment deleted -> next PR waits In review" ((NbState 4) -eq 'In review' -and @(Merges7).Count -eq $mergesBefore -and
     (CodeJob 4).detail -match 'PR https://github.com/o/news-bulletin/pull/4')
+
+  # F2: auto-merge turned off (comment deleted) while a merge is pending: back to In review,
+  # not merged. A pending entry for an item that was deleted from Plane is cleared too.
+  SetNbState 4 'Merge'
+  $s = StateJson; $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $s.pendingMerges = @{ $id4 = $now; 'gone-item' = $now }; PutState $s
+  $mergesF2 = @(Merges7).Count
+  $out = RunWorker 'ok'
+  Check "auto-merge off while pending -> In review with a comment, not merged, entry cleared" ((NbState 4) -eq 'In review' -and
+    @(Merges7).Count -eq $mergesF2 -and (NbComments 4) -match 'vault-loop: auto-merge is off for this build - review it and move it to Merge' -and
+    -not (Pending).Contains($id4))
+  Check "pending merge of a deleted item -> entry cleared" (-not (Pending).Contains('gone-item'))
 
   # G: the owner's own move to Merge keeps today's behaviour.
   SetNbState 4 'Merge'; Enq 'plane-merge' $id4

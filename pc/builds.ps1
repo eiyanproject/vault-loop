@@ -320,13 +320,16 @@ function ConvertFrom-BuildHtml([string]$h) {
   return [System.Net.WebUtility]::HtmlDecode($t)
 }
 
-# True when someone other than the bot commented "auto-merge" on the Build plan.
+# True when someone other than the bot commented exactly "auto-merge" on the Build plan:
+# a comment whose plain text, or one of whose lines, is only auto-merge (any case), so
+# "no auto-merge" or a sentence that mentions it doesn't count.
 # Read from Plane every time, never cached.
 function Get-AutoMerge($proj, $plan) {
   $me = (Get-Me).id
   foreach ($c in @(Get-All "/projects/$($proj.id)/issues/$($plan.id)/comments/")) {
     if ("$($c.created_by)" -eq "$me") { continue }
-    if ((ConvertFrom-BuildHtml "$($c.comment_html)") -match '(?i)\bauto-merge\b') { return $true }
+    $lines = @((ConvertFrom-BuildHtml "$($c.comment_html)") -split "`n" | ForEach-Object { $_.Trim() })
+    if ($lines -contains 'auto-merge') { return $true }   # -contains ignores case
   }
   return $false
 }

@@ -617,7 +617,11 @@ try {
   # still running leave it in Merge, retried later, for at most autoMergeWaitSeconds.
   function Invoke-Merge($job, [switch]$Auto) {
     $f = Find-PlaneItem "$($job.ref)"
-    if (-not $f) { return @{ status = 'done'; detail = "Plane item $($job.ref) not found (deleted?)" } }
+    if (-not $f) {
+      # A deleted item's pending auto-merge would be retried every run.
+      try { Set-PendingMerge "$($job.ref)" $null } catch { Log "  (could not clear the pending merge of $($job.ref): $($_.Exception.Message))" }
+      return @{ status = 'done'; detail = "Plane item $($job.ref) not found (deleted?)" }
+    }
     $proj = $f.proj; $item = $f.item; $key = $f.key; $itemUrl = $f.url
     $script:mergeTried["$($item.id)"] = $true   # the dispatcher retries pending merges not tried this run
     $pending = (Get-State).pendingMerges
@@ -640,6 +644,17 @@ try {
                 alert = @{ title = "Needs you: $key"; msg = "Not merged: $why"; priority = 'high'; tags = 'raising_hand'; click = $itemUrl } }
     }
     try {
+      # An auto-merge re-reads the Build plan's comments: the owner may have turned it off
+      # since the item went to Merge.
+      if ($Auto) {
+        $b = Get-Build $proj
+        if (-not $b -or -not $b.AutoMerge) {
+          Set-PendingMerge "$($item.id)" $null
+          Set-ItemState $proj $item 'In review'
+          Add-ItemComment $proj $item 'vault-loop: auto-merge is off for this build - review it and move it to Merge'
+          return @{ status = 'done'; detail = "${key}: auto-merge is off for this build; back to In review" }
+        }
+      }
       $row = @(Read-Registry $registryPath) | Where-Object { $_.Identifier -eq $proj.identifier } | Select-Object -First 1
       if (-not $row -or $row.Repos.Count -ne 1) { return & $needsYou "$($proj.identifier) has no single repo in the registry" 'done' }
       $prs = @(Get-All "/projects/$($proj.id)/issues/$($item.id)/links/" | ForEach-Object { "$($_.url)".TrimEnd('/') } |
@@ -700,10 +715,11 @@ esac
 
       $how = if ($out -match 'already merged') { 'was already merged' } else { 'merged (squash)' }
       $br = if ($out -match 'deleted branch (\S+)') { "; deleted branch $($Matches[1])" } else { '' }
-      Set-PendingMerge "$($item.id)" $null
       Set-ItemState $proj $item 'Done'
       Add-ItemComment $proj $item "vault-loop: $prUrl $how$br."
       Update-TicketNote $item @{ status = 'done' } "merged ${key}: [$prUrl]($prUrl)" $null
+      # Last and on its own: the PR is merged, so a failed state write must not send it to Needs you.
+      try { Set-PendingMerge "$($item.id)" $null } catch { Log "  (could not clear the pending merge of ${key}: $($_.Exception.Message))" }
       return @{ status = 'done'; detail = "${key}: $prUrl $how$br"
                 alert = @{ title = "Merged: $key"; msg = "$($item.name)"; priority = 'default'; tags = 'tada'; click = $prUrl } }
     } catch {
