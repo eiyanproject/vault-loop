@@ -446,3 +446,59 @@ function Get-DecisionAnswers($build) {
        Answer = (Get-LatestOwnerComment $build.Proj $d) }
   })
 }
+
+# --- Build items in the coding run (design section 3) --------------------------------------
+
+$MaxProposedItems = 10
+
+# The Module a build item is in, or $null (an item with no Module is an ordinary item).
+function Get-BuildModule($build, $item) {
+  if (-not $build) { return $null }
+  return @($build.Modules | Where-Object { @($_.Items | ForEach-Object { "$($_.id)" }) -contains "$($item.id)" })[0]
+}
+
+# The prompt's build section: the Module's goal, the build's summary (the Build plan's
+# first paragraph), every answered decision and the scope rule.
+function Get-BuildPromptSection($build, $item) {
+  $mod = Get-BuildModule $build $item
+  $summary = ''
+  if ("$($build.Plan.description_html)" -match '(?s)^\s*<p>(.*?)</p>') { $summary = (ConvertFrom-BuildHtml $Matches[1]).Trim() }
+  $name = ("$($build.Plan.name)" -replace '^Build plan:\s*', '')
+  $answers = @(Get-DecisionAnswers $build)
+  $dec = if ($answers.Count) {
+    ($answers | ForEach-Object { "- $($_.Key): $(($_.Question -replace "`n+", ' ').Trim())`n  The owner's answer: $(($_.Answer -replace "`n+", ' ').Trim())" }) -join "`n"
+  } else { 'None answered yet.' }
+  return @"
+# The build
+
+This item is part of the build of $name. $summary
+
+## Its Module: $($mod.Name)
+
+Goal: $($mod.Goal)
+
+## Decisions the owner answered
+
+$dec
+
+## Scope
+
+Do only this item. Anything else you think the build needs goes in /job/proposed.json as a JSON
+list, [{"name": "short imperative title", "description": "what to build"}]; the worker adds those as
+Proposed items for the owner. Do not build them now.
+"@
+}
+
+# Items the coding run proposed: created in Proposed with no Module (the owner adds one to
+# a Module to make it part of the build). At most $MaxProposedItems; returns the new keys.
+function Add-ProposedItems($proj, [object[]]$list) {
+  $state = (@(Get-All "/projects/$($proj.id)/states/") | Where-Object { $_.name -eq 'Proposed' } | Select-Object -First 1).id
+  $keys = @()
+  foreach ($p in @($list | Where-Object { $_ -is [System.Management.Automation.PSCustomObject] -and "$($_.name)".Trim() } | Select-Object -First $MaxProposedItems)) {
+    $name = "$($p.name)".Trim()
+    if ($name.Length -gt 200) { $name = $name.Substring(0, 200) }
+    $r = Invoke-Plane POST "/projects/$($proj.id)/issues/" @{ name = $name; description_html = "<p>$(ConvertTo-Html "$($p.description)")</p>"; state = $state; priority = 'none' }
+    $keys += "$($proj.identifier)-$($r.sequence_id)"
+  }
+  return $keys
+}

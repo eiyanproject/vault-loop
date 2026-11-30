@@ -8,6 +8,8 @@
 #   $env:FAKE_FETCH_FAIL       set: the "fetch" step fails like a clone of a missing repo
 #   $env:FAKE_MERGE            what the "merge" step does (see below)
 #   $env:FAKE_REPO             what the "create-repo" step does: new | exists-ours | exists-other (exit 4); creations go to repos.log
+#   $env:FAKE_PROPOSED         the "code" step copies this file to /job/proposed.json
+#   $env:FAKE_PR_URL           the URL the "publish" step reports (default https://github.com/o/alpha/pull/7)
 #   $env:FAKE_PLAN             the "plan" step copies this roadmap file to /job/roadmap.json
 #                              (and keeps /job/prompt.md and /job/idea.md in last-plan\)
 #
@@ -99,11 +101,12 @@ switch ($step) {
         if (Test-Path $marker) { Remove-Item $marker; exit 137 }
       }
     }
+    if ($env:FAKE_PROPOSED) { Copy-Item $env:FAKE_PROPOSED (HostPath '/job/proposed.json') -Force }
     if ($mounts['/home/node/.claude']) { [System.IO.File]::WriteAllText((Join-Path $mounts['/home/node/.claude'] "$sid.jsonl"), '{}') }
     exit 0
   }
   'merge' {
-    # $env:FAKE_MERGE: ok (default) | already | conflict | checks | closed | crash
+    # $env:FAKE_MERGE: ok (default) | already | conflict | checks | running | closed | crash
     $sc = if ($env:FAKE_MERGE) { $env:FAKE_MERGE } else { 'ok' }
     Add-Content (Join-Path $root 'merges.log') (@{ pr = $env:PR; repo = $env:REPO; scenario = $sc } | ConvertTo-Json -Compress)
     switch ($sc) {
@@ -111,6 +114,7 @@ switch ($step) {
       'already'  { Write-Output 'already merged'; Write-Output 'branch loop/alp-1-x was already gone'; exit 0 }
       'conflict' { Write-Output 'the PR has conflicts with its base branch'; exit 5 }
       'checks'   { Write-Output '1 check(s) failed on the PR'; exit 6 }
+      'running'  { Write-Output '1 check(s) still running: move it to Merge again when they finish'; exit 8 }
       'closed'   { Write-Output 'the PR was closed without merging'; exit 7 }
       default    { Write-Output "HTTP 502: bad gateway`nsecond line of the error`n  third line"; exit 1 }
     }
@@ -134,7 +138,7 @@ switch ($step) {
   'publish' {
     if ((Get-Content -Raw (HostPath '/work/commits')).Trim() -eq '0') { exit 3 }
     Copy-Item (HostPath '/job/pr.md') (Join-Path $root 'last-pr.md') -Force
-    Put '/job/pr-url.txt' 'https://github.com/o/alpha/pull/7'
+    Put '/job/pr-url.txt' $(if ($env:FAKE_PR_URL) { $env:FAKE_PR_URL } else { 'https://github.com/o/alpha/pull/7' })
     exit 0
   }
 }

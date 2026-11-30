@@ -89,6 +89,15 @@ class H(BaseHTTPRequestHandler):
                      "created_by": b.get("created_by", ACTOR)}
             item.setdefault("comments", []).append(entry)
             return self.send(201, entry)
+        if path == "/_uncomment" and method == "POST":
+            # test only: delete an issue's comments by one author
+            b = self.body()
+            proj = next((p for p in STORE["projects"] if p["id"] == b.get("project")), None)
+            item = next((i for i in proj["issues"] if i["id"] == b.get("issue")), None) if proj else None
+            if item is None:
+                return self.send(404, {"detail": "not found"})
+            item["comments"] = [c for c in item.get("comments", []) if c.get("created_by") != b.get("created_by")]
+            return self.send(200, {"comments": len(item["comments"])})
         if path == "/_deny_project_create" and method == "POST":
             DENY["create"] = bool(self.body().get("on"))
             return self.send(200, DENY)

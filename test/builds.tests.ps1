@@ -314,9 +314,114 @@ kept
   $ans = @(Get-DecisionAnswers $b)
   Check "decision: answer is the owner's latest comment" ($ans.Count -eq 1 -and $ans[0].Key -eq 'NB-5' -and $ans[0].Answer -eq 'Go with Digest & ship' -and
     $ans[0].Question -match 'What is it called\?' -and $ans[0].Question -match 'Digest' -and $ans[0].Question -notmatch 'Blocks module')
+
+  # --- Phase 5 task 7: build items in the coding run, proposed items, auto-merge -----------
+  # NB now: Build plan In review with the owner's auto-merge comment, NB-5 answered,
+  # NB-2/NB-3 in module 1, NB-4 and the gate NB-6 in module 2, repo o/news-bulletin.
+  function NbItem([int]$seq) { @((Proj 'NB').issues | Where-Object sequence_id -eq $seq)[0] }
+  function NbState([int]$seq) { $p = Proj 'NB'; $i = NbItem $seq; @($p.states | Where-Object id -eq $i.state)[0].name }
+  function SetNbState([int]$seq, [string]$name) {
+    $p = Proj 'NB'; Api5 PATCH "/projects/$($p.id)/issues/$((NbItem $seq).id)/" @{ state = @($p.states | Where-Object name -eq $name)[0].id } | Out-Null
+  }
+  function NbComments([int]$seq) { [System.Net.WebUtility]::HtmlDecode((@((NbItem $seq).comments) | ForEach-Object { $_.comment_html }) -join ' ') }
+  function Enq([string]$kind, [string]$ref) {
+    Invoke-RestMethod -Method Post "$($n8n.Url)/_enqueue" -ContentType 'application/json' -Body (@{ kind = $kind; ref = $ref } | ConvertTo-Json) | Out-Null
+  }
+  $statePath = Join-Path $cfgDir 'state.json'
+  function StateJson { if (Test-Path $statePath) { Get-Content -Raw $statePath | ConvertFrom-Json -AsHashtable } else { @{} } }
+  function PutState($s) { [System.IO.File]::WriteAllText($statePath, ($s | ConvertTo-Json -Depth 5), $u8) }
+  function Pending { $s = StateJson; if ($s.pendingMerges) { $s.pendingMerges } else { @{} } }
+  function Merges7 { @(Get-Content (Join-Path $dockerRoot 'merges.log') -ErrorAction SilentlyContinue | ForEach-Object { $_ | ConvertFrom-Json }) }
+  function RunWorker([string]$merge) { $env:FAKE_MERGE = $merge; & pwsh @wk 2>&1 | Out-String }
+  function Code7([int]$seq, [string]$merge, [string]$proposed) {
+    $s = StateJson; $s.codingStarts = @(); PutState $s
+    SetNbState $seq 'Approved'; Enq 'plane-item' (NbItem $seq).id
+    $env:FAKE_AGENT_SCENARIO = 'ok'; $env:FAKE_PR_URL = "https://github.com/o/news-bulletin/pull/$seq"
+    if ($proposed) { $pp = Join-Path $fixtures "proposed-$seq.json"; [System.IO.File]::WriteAllText($pp, $proposed, $u8); $env:FAKE_PROPOSED = $pp }
+    else { Remove-Item Env:\FAKE_PROPOSED -ErrorAction SilentlyContinue }
+    RunWorker $merge
+  }
+  function CodeJob([int]$seq) { $id = (NbItem $seq).id; @(Jobs | Where-Object { $_.ref -eq $id -and $_.kind -eq 'plane-item' })[-1] }
+  function Prompt7([int]$seq) {
+    $p = Join-Path $cfgDir "sessions\NB-$seq-job$((CodeJob $seq).id)\prompt.md"
+    if (Test-Path $p) { [System.IO.File]::ReadAllText($p) } else { '' }
+  }
+  function InModule([string]$id) { @((Proj 'NB').modules | Where-Object { @($_.issue_ids) -contains $id }).Count -gt 0 }
+
+  # A: the prompt, 12 proposed items (10 kept), auto-merge merges in the same run.
+  $long = 'L' * 250
+  $prop = '[' + ((@("{`"name`": `"$long`", `"description`": `"Too long a name.`"}") + (2..12 | ForEach-Object { "{`"name`": `"Extra $_`", `"description`": `"More work $_.`"}" })) -join ',') + ']'
+  $issuesBefore = @((Proj 'NB').issues).Count
+  $out = Code7 2 'ok' $prop
+  $pr2 = Prompt7 2
+  Check "build item: prompt has module goal, summary, answered decisions" (
+    $pr2 -match 'One keyword from one source\.' -and $pr2 -match 'A keyword news magazine\.' -and $pr2 -match 'What is it called\?' -and
+    $pr2 -match 'Go with Digest & ship' -and $pr2 -match '/job/proposed\.json' -and $pr2 -match '/standards' -and $pr2 -match 'Work item NB-2')
+  $newItems = @((Proj 'NB').issues | Where-Object { [int]$_.sequence_id -gt $issuesBefore })
+  $pst = @{}; foreach ($x in (Proj 'NB').states) { $pst[$x.id] = $x.name }
+  Check "build item: proposed.json -> Proposed items without a module" (
+    $newItems.Count -eq 10 -and @($newItems | Where-Object { $pst[$_.state] -ne 'Proposed' }).Count -eq 0 -and
+    @($newItems | Where-Object { InModule $_.id }).Count -eq 0 -and @($newItems | Where-Object { $_.name.Length -gt 200 }).Count -eq 0 -and
+    $newItems[0].name.Length -eq 200 -and $newItems[1].description_html -match 'More work 2' -and
+    (NbComments 2) -match "NB-$($issuesBefore + 1)" -and (NbComments 2) -match "NB-$($issuesBefore + 10)")
+  $j2 = CodeJob 2
+  Check "auto-merge on: PR merged in the same run" ((NbState 2) -eq 'Done' -and (Merges7)[-1].pr -eq 'https://github.com/o/news-bulletin/pull/2' -and
+    $j2.status -eq 'done' -and $j2.detail -match 'PR https://github.com/o/news-bulletin/pull/2' -and (Alerts 'Merged: NB-2').Count -eq 1 -and
+    (NbComments 2) -match 'merged \(squash\)' -and -not (Pending).Contains((NbItem 2).id))
+
+  # B: checks still running -> stays in Merge, pendingMerges keeps the first-seen time.
+  $issuesBefore = @((Proj 'NB').issues).Count
+  $t0 = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  $out = Code7 3 'running' '{ not json'
+  $id3 = (NbItem 3).id
+  $first3 = (Pending)[$id3]
+  Check "auto-merge on: running checks -> stays Merge, pendingMerges set" ((NbState 3) -eq 'Merge' -and $first3 -and [long]$first3 -ge $t0 - 5 -and
+    [long]$first3 -le $t0 + 120 -and (CodeJob 3).status -eq 'done' -and (Alerts 'Needs you: NB-3').Count -eq 0 -and (Merges7)[-1].pr -match '/pull/3$')
+  Check "build item: malformed proposed.json -> ignored" (@((Proj 'NB').issues).Count -eq $issuesBefore -and $out -match 'proposed\.json')
+  # Plane's webhook for the worker's own move to Merge queues a plane-merge job: it waits too.
+  Enq 'plane-merge' $id3
+  $out = RunWorker 'running'
+  Check "auto-merge: the webhook's merge job for a pending item waits too, first-seen kept" ((NbState 3) -eq 'Merge' -and
+    "$((Pending)[$id3])" -eq "$first3" -and (Alerts 'Needs you: NB-3').Count -eq 0)
+  Enq 'plane-merge' $id3
+  $out = RunWorker 'ok'
+  Check "auto-merge: checks finish -> merged, pendingMerges cleared" ((NbState 3) -eq 'Done' -and -not (Pending).Contains($id3))
+
+  # C: pending since more than 2 hours -> Needs you.
+  $id4 = (NbItem 4).id
+  $s = StateJson; $s.pendingMerges = @{ $id4 = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 7300 }; PutState $s
+  $out = Code7 4 'running' $null
+  Check "auto-merge: pending > 2h -> Needs you" ((NbState 4) -eq 'Needs you' -and (NbComments 4) -match 'checks still running after 2 hours' -and
+    -not (Pending).Contains($id4) -and (Alerts 'Needs you: NB-4').Count -eq 1)
+
+  # D: a failed check -> Needs you.
+  $out = Code7 4 'checks' $null
+  Check "auto-merge on: failed checks -> Needs you" ((NbState 4) -eq 'Needs you' -and (NbComments 4) -match 'check\(s\) failed' -and
+    -not (Pending).Contains($id4) -and (Alerts 'Needs you: NB-4').Count -eq 2)
+
+  # E: an item with no Module in a build project is an ordinary item.
+  $seqE = $issuesBefore   # the last proposed item
+  $mergesBefore = @(Merges7).Count; $issuesBefore = @((Proj 'NB').issues).Count
+  $out = Code7 $seqE 'ok' '[{"name": "Should not appear", "description": "x"}]'
+  Check "item without a Module in a build project: no build section, no auto-merge, no proposed items" ((NbState $seqE) -eq 'In review' -and
+    @(Merges7).Count -eq $mergesBefore -and (Prompt7 $seqE) -notmatch 'proposed\.json' -and (Prompt7 $seqE) -match "Work item NB-$seqE" -and
+    @((Proj 'NB').issues).Count -eq $issuesBefore)
+
+  # F (Review Focus 3): the owner deletes the auto-merge comment -> the next PR waits In review.
+  $np = Proj 'NB'
+  Invoke-RestMethod -Method Post "$($plane.Url)/_uncomment" -ContentType 'application/json' -Body (@{ project = $np.id; issue = (NbItem 1).id; created_by = 'u-owner' } | ConvertTo-Json) | Out-Null
+  $out = Code7 4 'ok' $null
+  Check "auto-merge comment deleted -> next PR waits In review" ((NbState 4) -eq 'In review' -and @(Merges7).Count -eq $mergesBefore -and
+    (CodeJob 4).detail -match 'PR https://github.com/o/news-bulletin/pull/4')
+
+  # G: the owner's own move to Merge keeps today's behaviour.
+  SetNbState 4 'Merge'; Enq 'plane-merge' $id4
+  $out = RunWorker 'running'
+  Check "owner's own Merge with running checks -> Needs you (unchanged)" ((NbState 4) -eq 'Needs you' -and (NbComments 4) -match 'still running: move it to Merge again' -and
+    -not (Pending).Contains($id4) -and (Alerts 'Needs you: NB-4').Count -eq 3)
 } finally {
   foreach ($f in $plane, $n8n) { Stop-Process -Id $f.Proc.Id -Force -ErrorAction SilentlyContinue }
-  Remove-Item Env:\FAKE_DOCKER_ROOT, Env:\FAKE_PLAN -ErrorAction SilentlyContinue
+  Remove-Item Env:\FAKE_DOCKER_ROOT, Env:\FAKE_PLAN, Env:\FAKE_MERGE, Env:\FAKE_PROPOSED, Env:\FAKE_PR_URL, Env:\FAKE_AGENT_SCENARIO, Env:\FAKE_REPO -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }
 Write-Host "builds: $pass passed, $fail failed"

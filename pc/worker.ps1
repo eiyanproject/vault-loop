@@ -595,17 +595,38 @@ try {
     return $null
   }
 
+  # state.pendingMerges: item id -> unix seconds an auto-merge first found its checks
+  # still running. $since $null removes the entry.
+  $autoMergeWait = if ($null -ne $cfg.autoMergeWaitSeconds) { [int]$cfg.autoMergeWaitSeconds } else { 7200 }
+  function Set-PendingMerge([string]$itemId, $since) {
+    $s = Get-State
+    $pm = @{}; if ($s.pendingMerges) { foreach ($k in $s.pendingMerges.Keys) { $pm[$k] = $s.pendingMerges[$k] } }
+    if ($null -eq $since) { if (-not $pm.ContainsKey($itemId)) { return }; $pm.Remove($itemId) } else { $pm[$itemId] = [long]$since }
+    $s.pendingMerges = $pm; Save-State $s
+  }
+
   # An item moved to Merge: squash-merge its linked PR, delete the loop/ branch,
   # move the item to Done and the note to done (fixed for an error). Anything
   # that stops the merge (no PR, conflicts, failing checks) -> Needs you.
-  function Invoke-Merge($job) {
+  # -Auto (the worker moved a build item to Merge itself, auto-merge on): checks
+  # still running leave it in Merge, retried later, for at most autoMergeWaitSeconds.
+  function Invoke-Merge($job, [switch]$Auto) {
     $f = Find-PlaneItem "$($job.ref)"
     if (-not $f) { return @{ status = 'done'; detail = "Plane item $($job.ref) not found (deleted?)" } }
     $proj = $f.proj; $item = $f.item; $key = $f.key; $itemUrl = $f.url
-    if ($f.state -ne 'Merge') { return @{ status = 'done'; detail = "${key} is '$($f.state)', not Merge: skipped" } }
+    $pending = (Get-State).pendingMerges
+    $since = if ($pending -and $pending.ContainsKey("$($item.id)")) { [long]$pending["$($item.id)"] } else { $null }
+    # Plane's webhook for the worker's own move to Merge queues a plane-merge job too:
+    # while the item is pending, that job is an auto-merge as well.
+    if ($null -ne $since) { $Auto = $true }
+    if ($f.state -ne 'Merge') {
+      if ($null -ne $since) { Set-PendingMerge "$($item.id)" $null }
+      return @{ status = 'done'; detail = "${key} is '$($f.state)', not Merge: skipped" }
+    }
     $needsYou = {
       param([string]$why, [string]$status)
       try {
+        Set-PendingMerge "$($item.id)" $null
         Set-ItemState $proj $item 'Needs you' | Out-Null; Add-ItemComment $proj $item "vault-loop could not merge: $why" | Out-Null
         Update-TicketNote $item @{} "needs you on ${key}: could not merge - $why" $null | Out-Null
       } catch { Log "  (could not move $key to Needs you: $($_.Exception.Message))" }
@@ -625,7 +646,7 @@ try {
       $ghToken = Get-Secret 'github-token' 'gh auth token'
       if (-not $ghToken) { throw "no GitHub token: put one in $ConfigDir\github-token or sign in with gh" }
 
-      # Exit 5 conflicts, 6 checks failing or still running, 7 closed unmerged.
+      # Exit 5 conflicts, 6 checks failing, 7 closed unmerged, 8 checks still running.
       $m = Invoke-Agent 'merge' @() @{ GH_TOKEN = $ghToken; PR = $prUrl; REPO = $prRepo } @'
 set -e
 info=$(gh pr view "$PR" --json state,mergeable,headRefName,statusCheckRollup)
@@ -637,7 +658,7 @@ if [ "$state" = OPEN ]; then
   bad=$(jq '[.statusCheckRollup[]? | (.conclusion // .state // "") | select(test("FAILURE|ERROR|CANCELLED|TIMED_OUT|ACTION_REQUIRED|STARTUP_FAILURE"))] | length' <<<"$info")
   if [ "$bad" -gt 0 ]; then echo "$bad check(s) failed on the PR"; exit 6; fi
   running=$(jq '[.statusCheckRollup[]? | select((.status // "COMPLETED") != "COMPLETED" or (.state // "") == "PENDING" or (.state // "") == "EXPECTED")] | length' <<<"$info")
-  if [ "$running" -gt 0 ]; then echo "$running check(s) still running: move it to Merge again when they finish"; exit 6; fi
+  if [ "$running" -gt 0 ]; then echo "$running check(s) still running: move it to Merge again when they finish"; exit 8; fi
   gh pr merge "$PR" --squash
   echo "merged"
 else
@@ -648,11 +669,22 @@ case "$branch" in
 esac
 '@
       $out = "$($m.Out)".Trim()
-      if ($m.Code -in 5, 6, 7) { return & $needsYou (($out -split "`n")[-1].Trim()) 'done' }
+      if ($m.Code -eq 8 -and $Auto) {
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $first = if ($null -ne $since) { $since } else { $now }
+        if ($now - $first -ge $autoMergeWait) {
+          $for = if ($autoMergeWait % 3600 -eq 0) { "$($autoMergeWait / 3600) hours" } else { "$autoMergeWait seconds" }
+          return & $needsYou "checks still running after $for" 'done'
+        }
+        Set-PendingMerge "$($item.id)" $first
+        return @{ status = 'done'; detail = "${key}: checks still running; the merge is retried later" }
+      }
+      if ($m.Code -in 5, 6, 7, 8) { return & $needsYou (($out -split "`n")[-1].Trim()) 'done' }
       if ($m.Code -ne 0) { throw "merge failed (exit $($m.Code)): $out" }
 
       $how = if ($out -match 'already merged') { 'was already merged' } else { 'merged (squash)' }
       $br = if ($out -match 'deleted branch (\S+)') { "; deleted branch $($Matches[1])" } else { '' }
+      Set-PendingMerge "$($item.id)" $null
       Set-ItemState $proj $item 'Done'
       Add-ItemComment $proj $item "vault-loop: $prUrl $how$br."
       Update-TicketNote $item @{ status = 'done' } "merged ${key}: [$prUrl]($prUrl)" $null
@@ -691,8 +723,13 @@ esac
     if (-not $claudeToken) { throw "no claude-token in $ConfigDir - run worker.ps1 -Install ... -Apply (it asks for it)" }
     if (-not $ghToken) { throw "no GitHub token: put one in $ConfigDir\github-token or sign in with gh" }
 
+    # A build item (in one of its project's Modules) gets the build's context and may
+    # auto-merge; an item with no Module is an ordinary item.
+    $build = Get-Build $proj
+    if (-not (Get-BuildModule $build $item)) { $build = $null }
+
     $repo = $row.Repos[0]
-    $slug = (($item.name.ToLower() -replace '[^a-z0-9]+', '-').Trim('-'))
+    $slug =(($item.name.ToLower() -replace '[^a-z0-9]+', '-').Trim('-'))
     if ($slug.Length -gt 40) { $slug = $slug.Substring(0, 40).Trim('-') }
     $branch = "loop/$($key.ToLower())-$slug"
     $s = Get-State
@@ -712,13 +749,14 @@ esac
       $desc = ConvertFrom-Html "$($item.description_html)"
       $standards = if ($cfg.standards -and (Test-Path -LiteralPath $cfg.standards -PathType Container)) { $cfg.standards } else { $null }
       $standardsText = if ($standards) { "`n" + (Get-StandardsPrompt $standards (Get-ItemRequirementIds $desc) $row.System) + "`n" } else { '' }
+      $buildText = if ($build) { "`n" + (Get-BuildPromptSection $build $item) + "`n" } else { '' }
       Write-Utf8 (Join-Path $jobDir 'prompt.md') @"
 You are the vault-loop coding agent, working unattended. Nobody will answer questions during this run.
 
 # Work item $key - $($item.name)
 
 $desc
-$standardsText
+$standardsText$buildText
 # Where you are
 
 - Repository: $repo, cloned at /work/repo (your working directory), on branch $branch.
@@ -821,12 +859,49 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
       if ($pub.Code -ne 0) { throw "publish failed (exit $($pub.Code)): $($pub.Out.Trim())" }
       $prUrl = (Get-Content -Raw (Join-Path $jobDir 'pr-url.txt')).Trim().Split("`n")[-1].Trim()
 
+      # Auto-merge is read from the Build plan's comments now, so a deleted comment counts.
+      $auto = $false
+      if ($build) {
+        try { $auto = Get-AutoMerge $proj $build.Plan }
+        catch { Log "  (could not read auto-merge for ${key}, so it waits In review: $($_.Exception.Message))" }
+      }
       Invoke-Plane POST "/projects/$($proj.id)/issues/$($item.id)/links/" @{ title = "Pull request"; url = $prUrl } | Out-Null
       Set-ItemState $proj $item 'In review'
-      Add-ItemComment $proj $item "vault-loop opened a pull request: $prUrl (Claude Code session $sid). Review it, then move this item to Merge (or merge it on GitHub)."
+      Add-ItemComment $proj $item $(if ($auto) { "vault-loop opened a pull request: $prUrl (Claude Code session $sid). Auto-merge is on: it merges when its checks pass." }
+                                   else { "vault-loop opened a pull request: $prUrl (Claude Code session $sid). Review it, then move this item to Merge (or merge it on GitHub)." })
       Update-TicketNote $item @{ status = 'in-review' } "PR for ${key}: [$prUrl]($prUrl) - review it, then move $key to Merge (session ``$sid``)" $prUrl
+
+      # Build items: what the agent proposed becomes Proposed items with no Module. The
+      # PR is open, so a failure here is logged, never a failed run.
+      $propPath = Join-Path $jobDir 'proposed.json'
+      if ($build -and (Test-Path $propPath)) {
+        try {
+          $list = try { Get-Content -Raw $propPath | ConvertFrom-Json } catch { Log "  ${key}: proposed.json is not valid JSON; ignored"; $null }
+          if ($null -ne $list) {
+            $all = @($list)
+            $keys = @(Add-ProposedItems $proj $all)
+            if ($keys.Count) {
+              $more = if ($all.Count -gt $MaxProposedItems) { "; $($all.Count - $MaxProposedItems) more dropped (at most $MaxProposedItems)" } else { '' }
+              Add-ItemComment $proj $item "vault-loop: the agent proposed $($keys.Count) item(s), now in Proposed with no Module (add one to a Module to make it part of the build): $($keys -join ', ')$more"
+              Log "  proposed items: $($keys -join ', ')"
+            }
+          }
+        } catch { Log "  (could not add the proposed items for ${key}: $($_.Exception.Message))" }
+      }
+
+      # Auto-merge: the worker moves it to Merge itself and merges now; the merge logs and
+      # alerts its own outcome, and this job's result stays the PR.
+      if ($auto) {
+        try {
+          Set-ItemState $proj $item 'Merge'
+          $mr = Invoke-Merge @{ ref = $item.id } -Auto
+          Log "  auto-merge ${key}: $($mr.status): $($mr.detail)"
+          if ($mr.alert) { Send-Alert $mr.alert }
+        } catch { Log "  (auto-merge of ${key} failed: $($_.Exception.Message))" }
+      }
       return @{ status = 'done'; detail = "${key}: PR $prUrl (session $sid)"; outcome = 'pr'; claude = $cj
-                alert = @{ title = "PR ready: $key"; msg = "$($item.name) - review it, then move it to Merge"; priority = 'default'; tags = 'white_check_mark'; click = $prUrl } }
+                alert = @{ title = "PR ready: $key"; msg = $(if ($auto) { "$($item.name) - auto-merge is on" } else { "$($item.name) - review it, then move it to Merge" })
+                           priority = 'default'; tags = 'white_check_mark'; click = $prUrl } }
     } catch {
       # A step failed after the item went to Agent working (clone, push, PR...):
       # hand it back to you instead of leaving it there.
@@ -840,7 +915,7 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
       return @{ status = 'failed'; detail = "${key}: $err"; outcome = 'error'
                 alert = @{ title = "Coding failed: $key"; msg = $err; priority = 'high'; tags = 'x'; click = $itemUrl } }
     } finally {
-      foreach ($fn in 'result.md', 'claude.json', 'prompt.md') { $p = Join-Path $jobDir $fn; if (Test-Path $p) { Copy-Item $p $sessDir -Force } }
+      foreach ($fn in 'result.md', 'claude.json', 'prompt.md', 'proposed.json') { $p = Join-Path $jobDir $fn; if (Test-Path $p) { Copy-Item $p $sessDir -Force } }
       & $docker volume rm -f $vol 2>&1 | Out-Null
       Remove-Item -Recurse -Force $jobDir -ErrorAction SilentlyContinue
     }
