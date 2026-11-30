@@ -78,6 +78,7 @@ try {
     @{ n8nUrl = $n8n.Url; planeUrl = $plane.Url; planeWebUrl = 'https://plane.example.test'; workspace = 'ws'; vault = $vault
        registry = 'Systems.md'; docker = (Join-Path $root 'test\fake-docker.ps1'); maxCodingPerDay = $cap; vaultsRoot = $dir
        metricsUrls = @("$($n8n.Url)/vmA", "$($n8n.Url)/vmB"); ntfyUrl = "$($n8n.Url)/ntfy/topic"; stopPollSeconds = 1 } |
+      ForEach-Object { if ($script:stdDir) { $_.standards = $script:stdDir }; $_ } |
       ConvertTo-Json | Set-Content -Path (Join-Path $cfgDir 'config.json') -Encoding utf8
   }
   Set-Config 10
@@ -317,6 +318,62 @@ try {
   $loop = @((((Note 'Improvements/Down.md') -split '(?m)^## Loop')[-1]) -split "`n" | Where-Object { $_.Trim() })
   Check "merge step fails: the note's Loop entry is one line" ($loop.Count -eq 1 -and $loop[0] -match 'bad gateway second line of the error third line')
   Check "merge step fails: job failed, Needs you with the error" (@(Jobs | Where-Object ref -eq $iF2.id)[0].status -eq 'failed' -and (StateOf 'ALP' $iF2.sequence_id) -eq 'Needs you' -and @((Item 'ALP' $iF2.sequence_id).comments | Where-Object comment_html -match 'bad gateway').Count -eq 1)
+
+  # --- standards: requirements and checklists in every coding run ------------------
+  $script:stdDir = Join-Path $dir 'Standards'
+  New-Item -ItemType Directory -Force -Path (Join-Path $script:stdDir 'Systems') | Out-Null
+  $mid = [char]0xB7
+  [System.IO.File]::WriteAllText((Join-Path $script:stdDir 'Requirements.md'), (@"
+# Requirements
+
+## Observability
+
+### OBS-01 Metrics
+**Core** $mid applies: ``all`` $mid from #49, #60
+
+Every service exposes /metrics.
+Evidence: a scrape target is registered.
+
+### OBS-02 Alerts
+**Should** $mid applies: ``all`` $mid from #12
+
+Alerts go to the phone.
+"@ -replace "`r`n", "`n"), [System.Text.UTF8Encoding]::new($false))
+  [System.IO.File]::WriteAllText((Join-Path $script:stdDir 'Release gate.md'), "---`ntags: [requirements, checklist, release]`n---`n# Release gate`n- [ ] backups tested`n", [System.Text.UTF8Encoding]::new($false))
+  [System.IO.File]::WriteAllText((Join-Path $script:stdDir 'Notes.md'), "---`ntags: [misc]`n---`n# Not a checklist`n", [System.Text.UTF8Encoding]::new($false))
+  [System.IO.File]::WriteAllText((Join-Path $script:stdDir 'Systems\alpha.md'), "# alpha graded report`n", [System.Text.UTF8Encoding]::new($false))
+  Set-Config 10
+  # Older jobs may still be queued: run until the item's own job is handled.
+  function RunUntilDone { for ($k = 0; $k -lt 6; $k++) { Remove-Item (Join-Path $cfgDir 'state.json') -ErrorAction SilentlyContinue; $script:out = Run 'ok'; if (@(Jobs | Where-Object { $_.ref -eq $script:cur.id -and $_.status -ne 'queued' }).Count) { break } } }
+  $p = Proj 'ALP'
+  $iS = Api POST "/projects/$($p.id)/issues/" @{ name = 'With standards'; description_html = '<p>Add the endpoint.</p><p>Requirements: OBS-01</p>'; state = (StateId 'ALP' 'Approved') }
+  Enqueue $iS.id; $script:cur = $iS
+  $nCalls = @(Calls).Count
+  RunUntilDone
+  $sCalls = @(Calls)[$nCalls..(@(Calls).Count - 1)] | Where-Object { $_.step -eq 'code' }
+  $sd = Get-ChildItem (Join-Path $cfgDir 'sessions') -Directory | Where-Object Name -eq "ALP-$($iS.sequence_id)-job$((@(Jobs | Where-Object ref -eq $iS.id)[0]).id)"
+  $sp = Get-Content -Raw (Join-Path $sd.FullName 'prompt.md')
+  Check "standards: mounted read-only at /standards" ($sCalls.mounts -contains '/standards' -and @($sCalls.ro) -contains '/standards')
+  Check "standards: prompt has OBS-01 and its text" ($sp -match 'OBS-01 Metrics' -and $sp -match 'Every service exposes /metrics' -and $sp -notmatch 'OBS-02')
+  Check "standards: prompt lists Release gate.md as a checklist" ($sp -match 'Release gate\.md' -and $sp -notmatch 'Notes\.md')
+  Check "standards: prompt names the system's graded report" ($sp -match '/standards/Systems/alpha\.md')
+  Check "standards: prompt asks for a Requirements section in the summary" ($sp -match '(?m)Requirements' -and $sp -match 'result\.md' -and $sp -match 'met' -and $sp -match 'touched')
+  # no Requirements: line: checklists and report, no requirement list
+  $iT = Api POST "/projects/$($p.id)/issues/" @{ name = 'No req line'; description_html = '<p>Fix a typo.</p>'; state = (StateId 'ALP' 'Approved') }
+  Enqueue $iT.id; $script:cur = $iT
+  RunUntilDone
+  $sd = Get-ChildItem (Join-Path $cfgDir 'sessions') -Directory | Where-Object Name -eq "ALP-$($iT.sequence_id)-job$((@(Jobs | Where-Object ref -eq $iT.id)[0]).id)"
+  $tp = Get-Content -Raw (Join-Path $sd.FullName 'prompt.md')
+  Check "standards: no Requirements line -> checklists and report, no requirement text" ($tp -match 'Release gate\.md' -and $tp -match 'Systems/alpha\.md' -and $tp -notmatch 'Every service exposes')
+  # not configured
+  $script:stdDir = $null; Set-Config 10
+  $iU = Api POST "/projects/$($p.id)/issues/" @{ name = 'No standards'; description_html = '<p>Do it.</p>'; state = (StateId 'ALP' 'Approved') }
+  Enqueue $iU.id; $script:cur = $iU
+  $nCalls = @(Calls).Count
+  RunUntilDone
+  $uCalls = @(Calls)[$nCalls..(@(Calls).Count - 1)] | Where-Object { $_.step -eq 'code' }
+  $sd = Get-ChildItem (Join-Path $cfgDir 'sessions') -Directory | Where-Object Name -eq "ALP-$($iU.sequence_id)-job$((@(Jobs | Where-Object ref -eq $iU.id)[0]).id)"
+  Check "standards: no standards configured -> run still works, no mount" ((@(Jobs | Where-Object ref -eq $iU.id)[0].status -eq 'done') -and -not ($uCalls.mounts -contains '/standards') -and -not ((Get-Content -Raw (Join-Path $sd.FullName 'prompt.md')) -match '/standards'))
 } finally {
   foreach ($f in $plane, $n8n) { Stop-Process -Id $f.Proc.Id -Force -ErrorAction SilentlyContinue }
   Remove-Item Env:\FAKE_DOCKER_ROOT, Env:\FAKE_AGENT_SCENARIO -ErrorAction SilentlyContinue

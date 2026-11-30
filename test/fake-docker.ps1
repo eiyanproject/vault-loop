@@ -9,7 +9,7 @@
 #   $env:FAKE_MERGE            what the "merge" step does (see below)
 #
 # calls.log gets one JSON line per call: the step, the -e names (never values),
-# the mounts, and whether any argument contained a secret's value.
+# the mounts (ro: the ones mounted read-only), and whether any argument contained a secret's value.
 $root = $env:FAKE_DOCKER_ROOT
 New-Item -ItemType Directory -Force -Path (Join-Path $root 'vols') | Out-Null
 function Vol([string]$name) { $d = Join-Path $root "vols\$name"; New-Item -ItemType Directory -Force -Path $d | Out-Null; $d }
@@ -34,19 +34,19 @@ if ($args[0] -eq 'rm' -and $args[1] -eq '-f') {
 }
 if ($args[0] -ne 'run') { exit 1 }
 
-$step = ''; $name = ''; $mounts = @{}; $envNames = @(); $secretOnCmd = $false
+$step = ''; $name = ''; $mounts = @{}; $ro = @{}; $envNames = @(); $secretOnCmd = $false
 $secrets = @($env:GH_TOKEN, $env:CLAUDE_CODE_OAUTH_TOKEN) | Where-Object { $_ }
 for ($i = 1; $i -lt $args.Count; $i++) {
   $a = "$($args[$i])"
   foreach ($sv in $secrets) { if ($a.Contains($sv)) { $secretOnCmd = $true } }
   switch ($a) {
     '--label' { $i++; if ("$($args[$i])" -match '^vault-loop\.step=(.+)$') { $step = $Matches[1] } }
-    '-v' { $i++; $m = [regex]::Match("$($args[$i])", '^(.*):(/[^:]*)$'); $mounts[$m.Groups[2].Value] = $m.Groups[1].Value }
+    '-v' { $i++; $m = [regex]::Match("$($args[$i])", '^(.*):(/[^:]*)(:ro)?$'); $mounts[$m.Groups[2].Value] = $m.Groups[1].Value; if ($m.Groups[3].Success) { $ro[$m.Groups[2].Value] = $true } }
     '-e' { $i++; $envNames += "$($args[$i])" }
     '--name' { $i++; $name = "$($args[$i])" }
   }
 }
-Add-Content (Join-Path $root 'calls.log') (@{ step = $step; name = $name; env = $envNames; mounts = @($mounts.Keys | Sort-Object); secretOnCmd = $secretOnCmd } | ConvertTo-Json -Compress)
+Add-Content (Join-Path $root 'calls.log') (@{ step = $step; name = $name; env = $envNames; mounts = @($mounts.Keys | Sort-Object); ro = @($ro.Keys | Sort-Object); secretOnCmd = $secretOnCmd } | ConvertTo-Json -Compress)
 # Real bash fails on a script with Windows line endings (`set: -\r: invalid option`).
 if ("$($args[-1])".Contains("`r")) { Write-Output "bash: line 1: set: -`r: invalid option"; exit 2 }
 

@@ -58,6 +58,9 @@ param(
   # VictoriaMetrics base URLs (one per store) for coding usage.
   [Parameter(ParameterSetName = 'Install')] [string]$NtfyUrl,
   [Parameter(ParameterSetName = 'Install')] [string[]]$MetricsUrl,
+  # Optional: the requirements vault (Requirements.md, Systems/, checklists); mounted read-only
+  # in the coding runs.
+  [Parameter(ParameterSetName = 'Install')] [string]$Standards,
 
   [Parameter(ParameterSetName = 'Uninstall', Mandatory)] [switch]$Uninstall,
 
@@ -68,6 +71,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'loop-common.ps1')
+. (Join-Path $PSScriptRoot 'standards.ps1')
 
 # The inbox vault's ticket folders (docs/PHASE1.md section 2). Same list as the n8n workflow.
 $LoopFolders = @('Errors', 'Improvements', 'Housekeeping', 'Wishlist')
@@ -90,6 +94,10 @@ if ($Install) {
   $cfg.n8nUrl = $N8nUrl.TrimEnd('/'); $cfg.planeUrl = $PlaneUrl.TrimEnd('/'); $cfg.planeWebUrl = $PlaneWebUrl.TrimEnd('/')
   $cfg.workspace = $Workspace; $cfg.vault = $vaultFull; $cfg.registry = $Registry
   if ($NtfyUrl) { $cfg.ntfyUrl = $NtfyUrl }
+  if ($Standards) {
+    if (-not (Test-Path -LiteralPath $Standards -PathType Container)) { throw "-Standards '$Standards' is not a folder" }
+    $cfg.standards = (Resolve-Path -LiteralPath $Standards).Path
+  }
   # Split here: through pwsh -File a comma list arrives as one string.
   if ($MetricsUrl) {
     $cfg.metricsUrls = @($MetricsUrl | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().Trim("'", '"').TrimEnd('/') } | Where-Object { $_ })
@@ -700,13 +708,15 @@ esac
     try {
       $vaultDir = if ($row.Vault) { Join-Path $vaultsRoot $row.Vault } else { $null }
       $desc = ConvertFrom-Html "$($item.description_html)"
+      $standards = if ($cfg.standards -and (Test-Path -LiteralPath $cfg.standards -PathType Container)) { $cfg.standards } else { $null }
+      $standardsText = if ($standards) { "`n" + (Get-StandardsPrompt $standards (Get-ItemRequirementIds $desc) $row.System) + "`n" } else { '' }
       Write-Utf8 (Join-Path $jobDir 'prompt.md') @"
 You are the vault-loop coding agent, working unattended. Nobody will answer questions during this run.
 
 # Work item $key - $($item.name)
 
 $desc
-
+$standardsText
 # Where you are
 
 - Repository: $repo, cloned at /work/repo (your working directory), on branch $branch.
@@ -737,6 +747,7 @@ git rev-parse HEAD > /job/base.txt
 
       $mounts = @("${vol}:/work", "${jobDir}:/job", "${sessDir}:/home/node/.claude")
       if ($vaultDir -and (Test-Path -LiteralPath $vaultDir)) { $mounts += "${vaultDir}:/vault" }
+      if ($standards) { $mounts += "${standards}:/standards:ro" }
       # Moving the item to Needs you while this runs stops it (only this step: the
       # others are short).
       $c = Invoke-Agent 'code' $mounts @{ CLAUDE_CODE_OAUTH_TOKEN = $claudeToken } -Watch { Test-StoppedByOwner $proj $item } @'
