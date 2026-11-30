@@ -119,7 +119,7 @@ kept
   $stateNames = @($nb.states | ForEach-Object name)
   Check "plan: project NB created with seven states and labels" ($nb -and $nb.name -eq 'News Bulletin' -and
     @('Proposed', 'Approved', 'Agent working', 'In review', 'Merge', 'Needs you', 'Done' | Where-Object { $stateNames -notcontains $_ }).Count -eq 0 -and
-    @('change', 'project', 'incident', 'small', 'build-plan', 'decision', 'planner' | Where-Object { -not $lb[$_] }).Count -eq 0)
+    @('change', 'project', 'incident', 'small', 'build-plan', 'decision', 'planner', 'release-gate' | Where-Object { -not $lb[$_] }).Count -eq 0)
   Check "plan: modules in roadmap order" ((@($nb.modules | ForEach-Object name) -join '|') -eq 'Phase 1 - one keyword|Phase 2 - many keywords')
   $bySeq = @{}; foreach ($i in $nb.issues) { $bySeq[[int]$i.sequence_id] = $i }
   $m1 = @($nb.modules)[0]; $m2 = @($nb.modules)[1]
@@ -139,7 +139,8 @@ kept
   Check "plan: decisions in Needs you labelled decision" ($dec.name -eq 'Pick the name' -and $st[$dec.state] -eq 'Needs you' -and @($dec.labels) -contains $lb['decision'] -and
     $dec.description_html -match 'What is it called\?' -and $dec.description_html -match 'Digest' -and $dec.description_html -match 'Blocks module: 2')
   $gate = $bySeq[6]
-  Check "plan: Deploy + Release gate last, in Needs you, with the gate checklist" ($gate.name -eq 'Deploy + Release gate' -and $st[$gate.state] -eq 'Needs you' -and
+  Check "plan: Deploy + Release gate last, in Needs you, labelled release-gate, with the gate checklist" ($gate.name -eq 'Deploy + Release gate' -and $st[$gate.state] -eq 'Needs you' -and
+    @($gate.labels) -contains $lb['release-gate'] -and
     @($m2.issue_ids)[-1] -eq $gate.id -and $gate.description_html -match 'backups tested' -and $gate.description_html -match 'restore tested' -and @($nb.issues).Count -eq 6)
   $reg = [System.IO.File]::ReadAllText((Join-Path $vault 'Systems.md'))
   Check "plan: registry row added (Repo -)" ($reg -match '(?m)^\| alpha \|' -and $reg -match '(?m)^\| news \| News Bulletin \| - \| `NB` \| News Bulletin \|$' -and
@@ -348,6 +349,16 @@ kept
   }
   function InModule([string]$id) { @((Proj 'NB').modules | Where-Object { @($_.issue_ids) -contains $id }).Count -gt 0 }
 
+  # The Release gate approved by mistake: never coded, back to Needs you, no cap used.
+  $s = StateJson; $s.codingStarts = @(); PutState $s
+  $callsBefore = @(Calls).Count
+  SetNbState 6 'Approved'; Enq 'plane-item' (NbItem 6).id
+  $out = RunWorker 'ok'
+  $jg = @(Jobs | Where-Object { $_.ref -eq (NbItem 6).id -and $_.kind -eq 'plane-item' })[-1]
+  Check "release gate: Approved -> back to Needs you with the gate comment, no containers, no cap" ((NbState 6) -eq 'Needs you' -and
+    (NbComments 6) -match 'vault-loop: the Release gate is never coded - deploy, tick the checklist, then move it to Done' -and
+    $jg.status -eq 'done' -and @(Calls).Count -eq $callsBefore -and @((StateJson).codingStarts | Where-Object { $_ }).Count -eq 0)
+
   # A: the prompt, 12 proposed items (10 kept), auto-merge merges in the same run.
   $long = 'L' * 250
   $prop = '[' + ((@("{`"name`": `"$long`", `"description`": `"Too long a name.`"}") + (2..12 | ForEach-Object { "{`"name`": `"Extra $_`", `"description`": `"More work $_.`"}" })) -join ',') + ']'
@@ -494,12 +505,15 @@ kept
   $al = @(Complete-Builds)
   Check "complete: Gate still Needs you -> not finished" ($al.Count -eq 0 -and (NbState 1) -eq 'In review' -and
     (Note 'Wishlist/News.md') -notmatch 'build finished')
-  # The Gate renamed (so Get-Build finds none): all Module items Done is not enough.
+  # The Gate is found by its release-gate label, not its name: renamed it is still the Gate;
+  # without the label Get-Build finds none, and all Module items Done is not enough.
   SetAll 'Done' 'Done' 'Done' 'Done' 'Done'
   $gp = Proj 'NB'; $gi = NbItem 6
   Api5 PATCH "/projects/$($gp.id)/issues/$($gi.id)/" @{ name = 'Deploy done' } | Out-Null
-  Check "complete: Gate missing (renamed) -> not finished" (@(Complete-Builds).Count -eq 0 -and (NbState 1) -eq 'In review')
-  Api5 PATCH "/projects/$($gp.id)/issues/$($gi.id)/" @{ name = 'Deploy + Release gate' } | Out-Null
+  Check "gate: renamed, still found by its release-gate label" ((Get-Build (Proj 'NB')).Gate.id -eq $gi.id)
+  Api5 PATCH "/projects/$($gp.id)/issues/$($gi.id)/" @{ name = 'Deploy + Release gate'; labels = @() } | Out-Null
+  Check "complete: Gate missing (label removed) -> not finished" ($null -eq (Get-Build (Proj 'NB')).Gate -and @(Complete-Builds).Count -eq 0 -and (NbState 1) -eq 'In review')
+  Api5 PATCH "/projects/$($gp.id)/issues/$($gi.id)/" @{ labels = @(@($gp.labels | Where-Object name -eq 'release-gate')[0].id) } | Out-Null
   SetAll 'Done' 'Done' 'Done' 'Done' 'Done'
   $al = @(Complete-Builds)
   $nn = Note 'Wishlist/News.md'

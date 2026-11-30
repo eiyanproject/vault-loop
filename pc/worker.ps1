@@ -711,8 +711,15 @@ esac
     $proj = $f.proj; $item = $f.item; $key = $f.key; $itemUrl = $f.url; $stateName = $f.state
     if ($stateName -ne 'Approved') { return @{ status = 'done'; detail = "${key} is '$stateName', not Approved: skipped" } }
     # Builds first: a Build plan has no registry Repo until its repo is created.
-    if ((Get-ItemLabels $proj $item) -contains 'build-plan') { return Invoke-BuildStart $job $f }
-    if ((Get-ItemLabels $proj $item) -contains 'decision') { return Invoke-Decision $f }
+    $labels = @(Get-ItemLabels $proj $item)
+    if ($labels -contains 'build-plan') { return Invoke-BuildStart $job $f }
+    if ($labels -contains 'decision') { return Invoke-Decision $f }
+    # The Release gate is the owner's: never coded, no containers, no cap.
+    if ($labels -contains 'release-gate') {
+      Set-ItemState $proj $item 'Needs you'
+      Add-ItemComment $proj $item 'vault-loop: the Release gate is never coded - deploy, tick the checklist, then move it to Done'
+      return @{ status = 'done'; detail = "${key}: the Release gate is never coded; back to Needs you"; outcome = 'needs-you' }
+    }
 
     $row = @(Read-Registry $registryPath) | Where-Object { $_.Identifier -eq $proj.identifier } | Select-Object -First 1
     $why = if (-not $row) { "project $($proj.identifier) is not in the registry" }
@@ -735,7 +742,7 @@ esac
     if (-not (Get-BuildModule $build $item)) { $build = $null }
 
     $repo = $row.Repos[0]
-    $slug =(($item.name.ToLower() -replace '[^a-z0-9]+', '-').Trim('-'))
+    $slug = (($item.name.ToLower() -replace '[^a-z0-9]+', '-').Trim('-'))
     if ($slug.Length -gt 40) { $slug = $slug.Substring(0, 40).Trim('-') }
     $branch = "loop/$($key.ToLower())-$slug"
     $s = Get-State

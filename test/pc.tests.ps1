@@ -76,8 +76,8 @@ Text after the table.
     $out = & $run
     Check "plan lists both projects to create" (([regex]::Matches($out, 'create project')).Count -eq 2)
     Check "plan reuses Plane's own Done state" ($out -notmatch 'state Done\s+create')
-    # per project: create it, 6 states (Done is Plane's own), 7 labels
-    Check "setup-plane: plan counts 3 more changes per project" ($out -match '28 change\(s\) to make')
+    # per project: create it, 6 states (Done is Plane's own), 8 labels
+    Check "setup-plane: plan counts 3 more changes per project" ($out -match '30 change\(s\) to make')
     Check "plan skips a row without an identifier" ($out -match 'skip\s+row without a Plane identifier')
     Check "plan ignores tables outside its section" ($out -notmatch 'GAM')
     Check "plan makes no writes" ((& $writes) -eq 0)
@@ -95,7 +95,7 @@ Text after the table.
       Check "$($p.identifier) has one Done" (@($names | Where-Object { $_ -eq 'Done' }).Count -eq 1)
       $defaults = @($p.states | Where-Object default)
       Check "$($p.identifier) default state is Proposed, only" ($defaults.Count -eq 1 -and $defaults[0].name -eq 'Proposed')
-      Check "$($p.identifier) has the seven labels" ((@($p.labels | ForEach-Object name | Sort-Object) -join ',') -eq 'build-plan,change,decision,incident,planner,project,small')
+      Check "$($p.identifier) has the eight labels" ((@($p.labels | ForEach-Object name | Sort-Object) -join ',') -eq 'build-plan,change,decision,incident,planner,project,release-gate,small')
       Check "setup-plane: build-plan, decision, planner labels exist after -Apply ($($p.identifier))" ((@('build-plan','decision','planner') | Where-Object { @($p.labels | ForEach-Object name) -notcontains $_ }).Count -eq 0)
       Check "$($p.identifier) keeps Plane's extra states" ($names -contains 'Backlog')
     }
@@ -112,7 +112,7 @@ Text after the table.
     Check "Get-Me returns the token's user" ((Get-Me).id -eq 'u-bot')
     $np = Invoke-Plane POST '/projects/' @{ name = 'Fresh One'; identifier = 'FRS' }
     $made = @(Initialize-LoopProject $np.id)
-    Check "Initialize-LoopProject: first call creates states and labels" ($made.Count -eq 13)
+    Check "Initialize-LoopProject: first call creates states and labels" ($made.Count -eq 14)
     $fs = Invoke-RestMethod "$base/_dump"
     $fp = @($fs.projects | Where-Object identifier -eq 'FRS')[0]
     Check "Initialize-LoopProject: Proposed is the only default, one Done" (@($fp.states | Where-Object default).Count -eq 1 -and @($fp.states | Where-Object default)[0].name -eq 'Proposed' -and @($fp.states | Where-Object name -eq 'Done').Count -eq 1)
@@ -161,7 +161,7 @@ Text after the table.
       Check "rate limit: Plane said 429 at least once" ($c.limited -ge 1)
       Check "rate limit: the script waited and said so" ($out -match "rate limit: waiting 1 s")
       Check "rate limit: setup still finished" ($out -match 'Done: \d+ change\(s\) made' -and @($store.projects).Count -eq 3)
-      Check "rate limit: every project got its labels" (@($store.projects | Where-Object { @($_.labels).Count -ne 7 }).Count -eq 0)
+      Check "rate limit: every project got its labels" (@($store.projects | Where-Object { @($_.labels).Count -ne 8 }).Count -eq 0)
     } finally {
       Stop-Process -Id $srv2.Id -Force -ErrorAction SilentlyContinue
     }

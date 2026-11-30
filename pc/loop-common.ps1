@@ -189,6 +189,7 @@ $LoopLabels = @(
   @{ name = 'build-plan'; color = '#0EA5E9' }
   @{ name = 'decision';   color = '#F59E0B' }
   @{ name = 'planner';    color = '#8B5CF6' }
+  @{ name = 'release-gate'; color = '#64748B' }
 )
 
 # The token's own user (the worker's bot id).

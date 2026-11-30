@@ -202,7 +202,6 @@ exit 0
 # (Plane's webhook queues its job; the dispatcher never runs coding itself).
 
 $PriorityRank = @{ urgent = 0; high = 1; medium = 2; low = 3; none = 4 }
-$GateName = 'Deploy + Release gate'
 
 # config autoStart: which kinds of item may start on their own.
 function Get-AutoStart() {
@@ -245,7 +244,7 @@ function Update-Stopped($ix) {
   foreach ($id in $ix.Keys) {
     $e = $ix[$id]
     if ($e.state -eq 'Needs you') {
-      if (@($e.labels) -notcontains 'decision' -and "$($e.item.name)" -ne $GateName -and -not $list.Contains($id)) { $list.Add($id) }
+      if (-not @($e.labels | Where-Object { $_ -in 'decision', 'release-gate' }).Count -and -not $list.Contains($id)) { $list.Add($id) }
     } elseif ($e.state -in 'Proposed', 'Approved', 'Done') { [void]$list.Remove($id) }
   }
   $new = @($list)
@@ -278,7 +277,7 @@ function Get-DispatchCandidates($plan, $builds, $state, $ix = $null) {
     $e = $ix[$id]
     if (-not $e -or $buildProj.ContainsKey("$($e.proj.id)")) { continue }
     if ($e.state -ne 'Proposed' -or $stopped -contains $id) { continue }
-    if (@($e.labels | Where-Object { $_ -in 'build-plan', 'decision' }).Count -or "$($e.item.name)" -eq $GateName) { continue }
+    if (@($e.labels | Where-Object { $_ -in 'build-plan', 'decision', 'release-gate' }).Count) { continue }
     if (-not @(Get-StartKinds "$($e.item.priority)" $e.labels | Where-Object { $allow -contains $_ }).Count) { continue }
     $seen[$id] = $true
     $out.Add(@{ id = $id; key = "$($e.proj.identifier)-$($e.item.sequence_id)"; kind = 'planner'; rank = (Get-PriorityRank "$($e.item.priority)")

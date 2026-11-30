@@ -265,7 +265,7 @@ exit 0
       $gateFile = if ($standards) { Join-Path $standards 'Release gate.md' } else { $null }
       $gateHtml = if ($gateFile -and (Test-Path -LiteralPath $gateFile)) { ConvertTo-HtmlParas ([System.IO.File]::ReadAllText($gateFile)) }
                   else { '<p>Release gate: deploy the system, then check its backups and a tested restore, monitoring and alerts, and its hostname before moving this item to Done.</p>' }
-      $gate = & $newItem 'Deploy + Release gate' ('<p>Yours, never coded: deploy the system, go through this checklist, then move this item to Done.</p>' + $gateHtml) 'Needs you' @() $null $null
+      $gate = & $newItem 'Deploy + Release gate' ('<p>Yours, never coded: deploy the system, go through this checklist, then move this item to Done.</p>' + $gateHtml) 'Needs you' @('release-gate') $null $null
       Invoke-Plane POST "/projects/$pid_/modules/$($made[-1].Id)/module-issues/" @{ issues = @($gate.id) } | Out-Null
       $gateKey = "$ident-$($gate.sequence_id)"
 
@@ -333,7 +333,7 @@ function Get-AutoMerge($proj, $plan) {
 
 # The build in a project: its Build plan, Modules (in the order Plane lists them, or by
 # created_at when every module has one), items per module by sequence_id, the decision
-# items, the "Deploy + Release gate" item (also the last item of the last module), the
+# items, the Release gate (the item labelled release-gate, also the last item of the last module), the
 # auto-merge flag and the repo from the plan's "Repo:" line. $null without a build-plan item.
 function Get-Build($proj) {
   $labelName = @{}; foreach ($l in @(Get-All "/projects/$($proj.id)/labels/")) { $labelName["$($l.id)"] = "$($l.name)" }
@@ -353,7 +353,7 @@ function Get-Build($proj) {
   return [pscustomobject]@{
     Proj = $proj; Plan = $plan; Modules = $modules
     Decisions = @($issues | Where-Object { & $has $_ 'decision' } | Sort-Object { [int]$_.sequence_id })
-    Gate = @($issues | Where-Object { $_.name -eq 'Deploy + Release gate' })[0]
+    Gate = @($issues | Where-Object { & $has $_ 'release-gate' } | Sort-Object { [int]$_.sequence_id })[0]
     AutoMerge = (Get-AutoMerge $proj $plan); Repo = $repo
   }
 }
