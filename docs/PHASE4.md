@@ -99,7 +99,7 @@ backticked `owner/name` per system that takes coding jobs, and may have a
    `~\.vault-loop\github-token` if that file exists.
 
 Renew the Claude token before it expires: the worker logs a warning in the last
-30 days (`credential_expires_at`).
+30 days (`credential_expires_at`); how to renew it is under Troubleshooting.
 
 ## Usage dashboard and phone alerts
 
@@ -138,6 +138,49 @@ ntfy token that may publish to that topic, asked for at a hidden prompt):
 
 The title goes in the query string, so item names in any language are fine. A
 send gets two tries of 20 seconds; if both fail, the log says `alert failed after 2 tries`.
+
+## Troubleshooting
+
+**An item is in Needs you.** The worker moved it there and left a comment on the
+item (and a high-priority phone alert if ntfy is set up). Read the comment: it
+is one of
+- a question from the agent (`vault-loop needs you: ...`),
+- "finished without committing a change", with the agent's notes,
+- "the coding run failed: ...", with the Claude Code session id,
+- "which repo?" (the system has no `Repo` in the registry, or several).
+
+Answer it, fix the cause (the item text, the registry's `Repo` column, or the
+error), then move the item back to **Approved**: Plane's webhook queues it again.
+The transcript of a run is in `~\.vault-loop\sessions\<item>-job<n>\` for 30
+days. The ticket note stays `status: queued` with a `## Loop` line saying why.
+
+**Coding is paused, or the daily cap is reached.** Approved items stay queued
+and nothing is lost; triage keeps running.
+- *Usage limit:* the item went back to **Approved** with a comment, the run
+  counts as failed, and `state.json` holds `pausedUntil`. The worker retries
+  after the reset time Claude gave (an hour if it couldn't be read). Nothing to
+  do but wait. To resume sooner, once your limit has reset, delete `pausedUntil`
+  from `~\.vault-loop\state.json` (or set it to `0`).
+- *Daily cap:* `maxCodingPerDay` coding starts since local midnight (default 3;
+  runs that fail count too). Waiting jobs run after midnight, or raise the
+  number in `~\.vault-loop\config.json`.
+- To see which: run `pwsh -File pc\worker.ps1` by hand. With a coding job
+  waiting it prints `Coding jobs wait: paused for the usage limit until ...` or
+  `daily cap reached (n of m coding jobs today)`. There is no alert for the cap.
+
+**Renew the Claude token before it expires.** The worker logs a warning and
+sends one "Renew the Claude token" alert a day once less than 30 days are left
+(after a coding run). The token lasts a year. To renew:
+1. `docker run -it --rm vault-loop-agent claude setup-token`, open the link,
+   approve, copy the new token.
+2. Delete `~\.vault-loop\claude-token`. A re-run of the install keeps a token
+   that is there, so it must go first.
+3. Re-run the worker install (`docs/PHASE3.md`, same parameters, with `-Apply`)
+   and paste the token at the hidden prompt.
+
+The worker reads the token for every job, so the next coding job uses it. If the
+token already expired, coding runs fail and land in **Needs you** with the error
+until you renew it.
 
 ## What it keeps
 
