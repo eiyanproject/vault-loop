@@ -477,7 +477,8 @@ try {
     $a = @('run', '--rm', '--label', "vault-loop.step=$step")
     foreach ($m in $mounts) { $a += @('-v', $m) }
     foreach ($k in $envs.Keys) { $a += @('-e', $k) }
-    $a += @($image, 'bash', '-lc', $script)
+    # A Windows checkout (core.autocrlf) gives the here-strings CRLF; bash needs LF.
+    $a += @($image, 'bash', '-lc', ($script -replace "`r", ''))
     foreach ($k in $envs.Keys) { Set-Item "Env:$k" $envs[$k] }
     try { $out = & $docker @a 2>&1 | Out-String; $code = $LASTEXITCODE }
     finally { foreach ($k in $envs.Keys) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } }
