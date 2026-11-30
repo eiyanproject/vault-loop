@@ -21,9 +21,16 @@ if ($args[0] -eq 'volume') {
   exit 1
 }
 # `kill <name>`: the running "slow" code step sees the marker and exits like a killed container.
+# $env:FAKE_KILL_FAIL set: `kill` fails like a container still being created, and
+# only `rm -f <name>` stops it.
 if ($args[0] -eq 'kill') {
-  Set-Content (Join-Path $root 'killed') "$($args[1])"
-  Add-Content (Join-Path $root 'calls.log') (@{ kill = "$($args[1])" } | ConvertTo-Json -Compress); exit 0
+  Add-Content (Join-Path $root 'calls.log') (@{ kill = "$($args[1])" } | ConvertTo-Json -Compress)
+  if ($env:FAKE_KILL_FAIL) { Write-Output "Error response from daemon: container $($args[1]) is not running"; exit 1 }
+  Set-Content (Join-Path $root 'killed') "$($args[1])"; exit 0
+}
+if ($args[0] -eq 'rm' -and $args[1] -eq '-f') {
+  Add-Content (Join-Path $root 'calls.log') (@{ rm = "$($args[2])" } | ConvertTo-Json -Compress)
+  Set-Content (Join-Path $root 'killed') "$($args[2])"; exit 0
 }
 if ($args[0] -ne 'run') { exit 1 }
 

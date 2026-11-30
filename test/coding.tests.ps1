@@ -188,22 +188,29 @@ try {
   Check "alert: the renewal reminder only once a day" (@(Captures | Where-Object { [uri]::UnescapeDataString($_.query) -match 'Renew the Claude token' }).Count -eq 1)
 
   # --- stopping from Plane: Needs you while the code step runs ------------------------
-  Write-Note 'Improvements/Stop me.md' "---`ntype: improvement`nstatus: queued`nsystems: [alpha]`n---`n# Stop me`n"
-  $iS = New-ApprovedItem 'ALP' 'Stop me' 'Improvements/Stop me.md'
-  Enqueue $iS.id
-  $codeBefore = @(Calls | Where-Object step -eq 'code').Count
-  $bg = Start-Job -ScriptBlock {
-    $env:FAKE_DOCKER_ROOT = $using:dockerRoot; $env:FAKE_AGENT_SCENARIO = 'slow'
-    $a = $using:wk; & pwsh @a 2>&1 | Out-String
+  # Runs one slow coding job in the background and moves its item to Needs you
+  # once the code step runs (the fake step loops until killed, 30 s at most).
+  function Stop-Run([string]$name, [string]$killFail) {
+    Write-Note "Improvements/$name.md" "---`ntype: improvement`nstatus: queued`nsystems: [alpha]`n---`n# $name`n"
+    $it = New-ApprovedItem 'ALP' $name "Improvements/$name.md"
+    Enqueue $it.id
+    $codeBefore = @(Calls | Where-Object step -eq 'code').Count
+    $bg = Start-Job -ScriptBlock {
+      $env:FAKE_DOCKER_ROOT = $using:dockerRoot; $env:FAKE_AGENT_SCENARIO = 'slow'
+      if ($using:killFail) { $env:FAKE_KILL_FAIL = '1' }
+      $a = $using:wk; & pwsh @a 2>&1 | Out-String
+    }
+    for ($t = 0; $t -lt 300 -and @(Calls | Where-Object step -eq 'code').Count -eq $codeBefore; $t++) { Start-Sleep -Milliseconds 100 }
+    Start-Sleep -Seconds 2
+    Api PATCH "/projects/$((Proj 'ALP').id)/issues/$($it.id)/" @{ state = (StateId 'ALP' 'Needs you') } | Out-Null
+    $bg | Wait-Job -Timeout 90 | Receive-Job | Out-Null
+    $bg | Remove-Job -Force
+    return $it
   }
-  # The fake code step loops until killed (30 s at most); move the item once it runs.
-  for ($t = 0; $t -lt 300 -and @(Calls | Where-Object step -eq 'code').Count -eq $codeBefore; $t++) { Start-Sleep -Milliseconds 100 }
-  Start-Sleep -Seconds 2
-  Api PATCH "/projects/$((Proj 'ALP').id)/issues/$($iS.id)/" @{ state = (StateId 'ALP' 'Needs you') } | Out-Null
-  $out = $bg | Wait-Job -Timeout 90 | Receive-Job
-  $bg | Remove-Job -Force
+  $iS = Stop-Run 'Stop me' $null
   $jS = @(Jobs | Where-Object ref -eq $iS.id)[0]
   Check "stop: container killed" (@(Calls | Where-Object { $_.kill -like 'vault-loop-code-*' }).Count -eq 1)
+  Check "stop: a working kill needs no rm -f" (@(Calls | Where-Object rm).Count -eq 0)
   Check "stop: job done, says stopped by you" ($jS.status -eq 'done' -and $jS.detail -match 'stopped by you')
   Check "stop: no publish step ran" (@(Calls | Where-Object step | Select-Object -Last 1)[0].step -eq 'code')
   Check "stop: item stays Needs you" ((StateOf 'ALP' $iS.sequence_id) -eq 'Needs you')
@@ -212,6 +219,15 @@ try {
   Check "stop: alert 'Stopped: ALP-n'" (@(Captures | Where-Object { [uri]::UnescapeDataString($_.query) -match "title=Stopped: ALP-$($iS.sequence_id)" }).Count -eq 1)
   $stS = Get-Content -Raw (Join-Path $cfgDir 'state.json') | ConvertFrom-Json
   Check "stop: state.json lists the item as stopped" (@($stS.stopped) -contains $iS.id)
+
+  # A failed kill (container still being created, daemon hiccup) must not leave the
+  # container running: the failure is logged and the container removed.
+  $iK2 = Stop-Run 'Stop me hard' '1'
+  $logText = (Get-ChildItem (Join-Path $cfgDir 'logs') | Get-Content -Raw) -join "`n"
+  $rmCall = @(Calls | Where-Object { $_.rm -like 'vault-loop-code-*' })
+  Check "stop, kill fails: the failure is logged" ($logText -match 'docker kill vault-loop-code-\S+ failed \(exit 1\)')
+  Check "stop, kill fails: the container is removed with rm -f" ($rmCall.Count -eq 1 -and $logText -match "removed $([regex]::Escape($rmCall[0].rm)) \(docker rm -f\)")
+  Check "stop, kill fails: job still done, stopped by you" (@(Jobs | Where-Object ref -eq $iK2.id)[0].detail -match 'stopped by you')
 
   # --- the daily cap -----------------------------------------------------------------
   Set-Config 1

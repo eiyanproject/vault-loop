@@ -511,10 +511,18 @@ try {
         while (-not $p.WaitForExit($stopPollMs)) {
           if (& $Watch) {
             Log "  stopping ${name}: the owner moved the item to Needs you"
-            & $docker kill $name 2>&1 | Out-Null
             $stopped = $true
-            # A killed container ends its `docker run`; don't wait forever if it doesn't.
-            if (-not $p.WaitForExit(60000)) { $p.Kill($true) }
+            $ko = (& $docker kill $name 2>&1 | Out-String).Trim(); $kc = $LASTEXITCODE
+            if ($kc -ne 0) { Log "  (docker kill $name failed (exit $kc): $ko)" }
+            # A killed container ends its `docker run`. If it doesn't (or the kill
+            # failed, e.g. while the container was still being created), remove the
+            # container: killing only the local client would leave it running.
+            if (-not $p.WaitForExit($(if ($kc -eq 0) { 60000 } else { $stopPollMs }))) {
+              $ro = (& $docker rm -f $name 2>&1 | Out-String).Trim(); $rc = $LASTEXITCODE
+              if ($rc -eq 0) { Log "  removed $name (docker rm -f)" }
+              else { Log "  (docker rm -f $name failed (exit $rc): $ro - the container may still be running)" }
+              if (-not $p.WaitForExit(60000)) { $p.Kill($true) }
+            }
             break
           }
         }
