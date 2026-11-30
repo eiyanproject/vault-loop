@@ -674,6 +674,7 @@ esac
     if ($stateName -ne 'Approved') { return @{ status = 'done'; detail = "${key} is '$stateName', not Approved: skipped" } }
     # Builds first: a Build plan has no registry Repo until its repo is created.
     if ((Get-ItemLabels $proj $item) -contains 'build-plan') { return Invoke-BuildStart $job $f }
+    if ((Get-ItemLabels $proj $item) -contains 'decision') { return Invoke-Decision $f }
 
     $row = @(Read-Registry $registryPath) | Where-Object { $_.Identifier -eq $proj.identifier } | Select-Object -First 1
     $why = if (-not $row) { "project $($proj.identifier) is not in the registry" }

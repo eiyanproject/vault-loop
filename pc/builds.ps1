@@ -402,3 +402,47 @@ echo "created $REPO"
     return & $needsYou "starting the build failed: $err" 'failed'
   }
 }
+
+# --- Decision items (design section 4) -----------------------------------------------------
+
+# The owner's latest comment on an item as plain text, '' when only the bot has commented.
+# Latest = by created_at when every comment has one, else Plane's list order.
+function Get-LatestOwnerComment($proj, $item) {
+  $me = (Get-Me).id
+  $cs = @(Get-All "/projects/$($proj.id)/issues/$($item.id)/comments/")
+  if ($cs.Count -gt 1 -and -not @($cs | Where-Object { -not $_.created_at }).Count) { $cs = @($cs | Sort-Object { [datetime]$_.created_at }) }
+  $own = @($cs | Where-Object { "$($_.created_by)" -ne "$me" })
+  if (-not $own.Count) { return '' }
+  return (ConvertFrom-BuildHtml "$($own[-1].comment_html)").Trim()
+}
+
+# An Approved decision item: the owner's latest comment is the answer. Done, no containers.
+function Invoke-Decision($f) {
+  $proj = $f.proj; $item = $f.item; $key = $f.key
+  try {
+    if (-not (Get-LatestOwnerComment $proj $item)) {
+      Set-ItemState $proj $item 'Needs you'
+      Add-ItemComment $proj $item 'vault-loop: answer in a comment first, then move this to Approved'
+      return @{ status = 'done'; detail = "${key}: needs you - answer in a comment first"; outcome = 'needs-you'
+                alert = @{ title = "Needs you: $key"; msg = 'answer in a comment first, then move this to Approved'; priority = 'high'; tags = 'raising_hand'; click = $f.url } }
+    }
+    Set-ItemState $proj $item 'Done'
+    Add-ItemComment $proj $item 'vault-loop: answer recorded'
+    return @{ status = 'done'; detail = "${key}: decision answered"; outcome = 'decision-answered' }
+  } catch {
+    $err = "$($_.Exception.Message)"
+    if ($err.Length -gt 1500) { $err = $err.Substring(0, 1500) + '...' }
+    return @{ status = 'failed'; detail = "${key}: recording the decision failed: $err" }
+  }
+}
+
+# Done decisions with the owner's answer, for the module prompt: @{ Key; Question; Answer }.
+function Get-DecisionAnswers($build) {
+  $doneId = (@(Get-All "/projects/$($build.Proj.id)/states/") | Where-Object { $_.name -eq 'Done' } | Select-Object -First 1).id
+  return @(foreach ($d in $build.Decisions) {
+    if (-not $doneId -or "$($d.state)" -ne "$doneId") { continue }
+    $q = (ConvertFrom-BuildHtml "$($d.description_html)") -split "`n" | Where-Object { $_ -notmatch '^\s*Blocks module:' }
+    @{ Key = "$($build.Proj.identifier)-$($d.sequence_id)"; Question = (($q -join "`n") -replace "`n{3,}", "`n`n").Trim()
+       Answer = (Get-LatestOwnerComment $build.Proj $d) }
+  })
+}

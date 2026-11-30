@@ -283,6 +283,37 @@ kept
     @($b.Decisions).Count -eq 1 -and $b.Decisions[0].name -eq 'Pick the name' -and $b.Gate.name -eq 'Deploy + Release gate' -and
     $b.AutoMerge -eq $true -and $b.Repo -eq 'o/news-bulletin' -and $b.Proj.id -eq $np.id -and
     $null -eq (Get-Build (Proj 'ALP')) -and (@(Get-ItemLabels $np $bpi) -join ',') -eq 'build-plan')
+
+  # --- Phase 5 task 6: decision items are answered by comment ------------------------------
+  function DecItem { $p = Proj 'NB'; @($p.issues | Where-Object sequence_id -eq 5)[0] }
+  function DecState { $p = Proj 'NB'; $i = DecItem; @($p.states | Where-Object id -eq $i.state)[0].name }
+  function DecComments { $p = Proj 'NB'; @((Api5 GET "/projects/$($p.id)/issues/$((DecItem).id)/comments/").results) }
+  function ApproveDecision {
+    $p = Proj 'NB'; $ap = @($p.states | Where-Object name -eq 'Approved')[0].id
+    Api5 PATCH "/projects/$($p.id)/issues/$((DecItem).id)/" @{ state = $ap } | Out-Null
+    Invoke-RestMethod -Method Post "$($n8n.Url)/_enqueue" -ContentType 'application/json' -Body (@{ kind = 'plane-item'; ref = (DecItem).id } | ConvertTo-Json) | Out-Null
+    & pwsh @wk 2>&1 | Out-String | Out-Null
+  }
+  $callsBefore = @(Calls).Count
+  ApproveDecision
+  $cm = [System.Net.WebUtility]::HtmlDecode((DecComments | ForEach-Object { $_.comment_html }) -join ' ')
+  Check "decision: approved with no owner comment -> Needs you `"answer in a comment first`"" (
+    (DecState) -eq 'Needs you' -and $cm -match 'vault-loop: answer in a comment first, then move this to Approved' -and
+    (Alerts 'Needs you: NB-5').Count -eq 1 -and @(Calls).Count -eq $callsBefore)
+
+  $np = Proj 'NB'
+  foreach ($t in '<p>Maybe Bulletin</p>', '<p>Go with <b>Digest</b> &amp; ship</p>') {
+    Invoke-RestMethod -Method Post "$($plane.Url)/_comment" -ContentType 'application/json' -Body (@{ project = $np.id; issue = (DecItem).id; comment_html = $t; created_by = 'u-owner' } | ConvertTo-Json) | Out-Null
+  }
+  ApproveDecision
+  $cm = [System.Net.WebUtility]::HtmlDecode((DecComments | ForEach-Object { $_.comment_html }) -join ' ')
+  Check "decision: approved -> Done, no container" ((DecState) -eq 'Done' -and $cm -match 'vault-loop: answer recorded' -and
+    @(Calls).Count -eq $callsBefore)
+
+  $b = Get-Build (Proj 'NB')
+  $ans = @(Get-DecisionAnswers $b)
+  Check "decision: answer is the owner's latest comment" ($ans.Count -eq 1 -and $ans[0].Key -eq 'NB-5' -and $ans[0].Answer -eq 'Go with Digest & ship' -and
+    $ans[0].Question -match 'What is it called\?' -and $ans[0].Question -match 'Digest' -and $ans[0].Question -notmatch 'Blocks module')
 } finally {
   foreach ($f in $plane, $n8n) { Stop-Process -Id $f.Proc.Id -Force -ErrorAction SilentlyContinue }
   Remove-Item Env:\FAKE_DOCKER_ROOT, Env:\FAKE_PLAN -ErrorAction SilentlyContinue
