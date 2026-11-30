@@ -15,6 +15,8 @@ function Test-Roadmap($rm) {
   $text = { param($o, [string]$k) $o -and ($o.PSObject.Properties.Name -contains $k) -and "$($o.$k)".Trim() -ne '' }
   $list = { param($o, [string]$k) $o -and ($o.PSObject.Properties.Name -contains $k) -and ($null -eq $o.$k -or $o.$k -is [array]) }
   if (-not (& $text $rm 'name')) { return 'it has no name' }
+  # The name goes into the registry's markdown table.
+  if ("$($rm.name)" -match '[|\r\n]' -or "$($rm.name)".Length -gt 80) { return 'its name must be one line of at most 80 characters, without |' }
   if ("$($rm.identifier)" -cnotmatch '^[A-Z][A-Z0-9]{1,9}$') { return "identifier '$($rm.identifier)' must be 2-10 capital letters and digits, starting with a letter" }
   if ("$($rm.repo)" -notmatch '^[\w.-]+/[\w.-]+$') { return "repo '$($rm.repo)' is not owner/name" }
   if ("$($rm.visibility)" -notin 'public', 'private') { return "visibility '$($rm.visibility)' must be public or private" }
@@ -65,6 +67,8 @@ function Invoke-PlanBuild([string]$ref, $note, [string]$full) {
     return @{ status = $(if ($status) { $status } else { 'done' }); detail = "${ref}: needs you - $why"
               alert = @{ title = "Needs you: $base"; msg = "$why ($ref)"; priority = 'high'; tags = 'raising_hand' } }
   }
+  # The id becomes a job folder name and a registry cell.
+  if ($system -notmatch '^[A-Za-z0-9._-]+$') { return & $needsYou "the system id '$system' may only use letters, digits, ., _ and -" }
 
   # The plan vault: a folder next to the inbox vault, like the registry's Vault column.
   $planName = "$($note.Fm['plan'])".Trim()
@@ -560,12 +564,13 @@ function Get-ChainItems($build) {
 #    started (it only approves Proposed ones); everything before it is Done by definition;
 #  - every decision blocking its Module (blocks_module <= its number) is Done;
 #  - its id is not in $stopped (items the owner stopped).
-# The Gate and items with no Module are never considered.
+# The Gate, items with no Module and Cancelled items are never considered.
 function Get-BuildNext($build, [string[]]$stopped = @()) {
   $names = $build.Names
   $st = { param($i) $names["$($i.state)"] }
   if ((& $st $build.Plan) -notin 'Approved', 'In review') { return $null }
-  $chain = @(Get-ChainItems $build)
+  # Items in a Cancelled-group state are left out: the chain goes past them.
+  $chain = @(Get-ChainItems $build | Where-Object { $build.Groups["$($_.state)"] -ne 'cancelled' })
   foreach ($i in $chain) { if ((& $st $i) -in 'Needs you', 'Agent working', 'In review', 'Merge') { return $null } }
   $next = $chain | Where-Object { (& $st $_) -ne 'Done' } | Select-Object -First 1
   if (-not $next -or (& $st $next) -notin 'Proposed', 'Approved') { return $null }
@@ -582,7 +587,7 @@ function Get-BuildNext($build, [string[]]$stopped = @()) {
   return $next
 }
 
-# Builds whose Module items are all Done (Gate included): Build plan -> Done, a comment,
+# Builds whose Module items are all Done or Cancelled, and the Gate Done: Build plan -> Done, a comment,
 # the inbox note status done with a Loop line. Returns the alerts for the dispatcher.
 # $builds: Get-Builds' result when the caller has it (one read per run), else read here.
 function Complete-Builds($builds = $null) {
@@ -593,7 +598,8 @@ function Complete-Builds($builds = $null) {
       $names = $b.Names
       if ($names["$($b.Plan.state)"] -notin 'Approved', 'In review') { continue }
       $all = @($b.Modules | ForEach-Object { $_.Items })
-      if (-not $all.Count -or @($all | Where-Object { $names["$($_.state)"] -ne 'Done' }).Count) { continue }
+      # A Module item in a Cancelled-group state counts as done; the Gate (below) must be Done.
+      if (-not $all.Count -or @($all | Where-Object { $names["$($_.state)"] -ne 'Done' -and $b.Groups["$($_.state)"] -ne 'cancelled' }).Count) { continue }
       # The Gate itself must exist and be Done, even if it is not (any longer) a Module item.
       if (-not $b.Gate -or $names["$($b.Gate.state)"] -ne 'Done') { continue }
       $ident = "$($b.Proj.identifier)"; $key = "$ident-$($b.Plan.sequence_id)"

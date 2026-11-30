@@ -191,6 +191,16 @@ try {
   Check "planner: cap reached -> still planned, not counted in the cap" (@(PlanCalls).Count -eq 5 -and @((StateJson).codingStarts).Count -eq 3 -and
     @(Jobs | Where-Object { $_.kind -eq 'plan-day' -and $_.ref -eq 'now2' })[0].status -eq 'done')
 
+  # An order whose ids are all unknown is a failed plan: yesterday's plan.json stays, one alert.
+  $ghost = Join-Path $fixtures 'ghost.json'
+  [System.IO.File]::WriteAllText($ghost, (@{ order = @(@{ id = 'nope-1'; start = $true; reason = 'x' }, @{ id = 'nope-2'; start = $false; reason = 'y' }); summary = 'ghosts' } | ConvertTo-Json -Depth 5), $u8)
+  $before = Get-Content -Raw $planJson
+  $fails = (Alerts 'Planner failed').Count
+  Enq 'plan-day' 'ghost'
+  $null = RunWorker $ghost
+  $jg = @(Jobs | Where-Object { $_.kind -eq 'plan-day' -and $_.ref -eq 'ghost' })[0]
+  Check "planner: an order with no valid id -> failed, plan.json kept, one alert" ($jg.status -eq 'failed' -and (Get-Content -Raw $planJson) -eq $before -and
+    (Alerts 'Planner failed').Count -eq $fails + 1 -and (StateJson).lastPlanFailDay -eq '2026-12-03')
 
   # === The dispatcher (Task 10) ================================================================
   # Two more registry projects: GAM gets a Build plan with an empty Module, DEL a Module but no

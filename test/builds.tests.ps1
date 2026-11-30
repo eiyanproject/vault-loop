@@ -170,7 +170,13 @@ kept
   $r61.modules[0].items = @(1..60 | ForEach-Object { [ordered]@{ name = "Item $_"; description = 'x'; acceptance = @(); requirements = @() } })
   $taken = Roadmap; $taken.identifier = 'ALP'
   $nogoal = Roadmap; $nogoal.identifier = 'NG'; $nogoal.modules[1].Remove('goal')
-  foreach ($case in @(@('big', $r61, '61 items|at most 60'), @('taken', $taken, 'ALP.*taken|taken.*ALP'), @('nogoal', $nogoal, 'goal'))) {
+  # The name goes into the registry table: no |, no line break, at most 80 characters.
+  $pipe = Roadmap; $pipe.identifier = 'PIPE'; $pipe.name = 'News | Bulletin'
+  $twoline = Roadmap; $twoline.identifier = 'TWO'; $twoline.name = "News`nBulletin"
+  $longname = Roadmap; $longname.identifier = 'LONG'; $longname.name = 'N' * 81
+  $nameRule = 'name must be one line of at most 80 characters'
+  foreach ($case in @(@('big', $r61, '61 items|at most 60'), @('taken', $taken, 'ALP.*taken|taken.*ALP'), @('nogoal', $nogoal, 'goal'),
+                      @('pipe', $pipe, $nameRule), @('twoline', $twoline, $nameRule), @('longname', $longname, $nameRule))) {
     $ref = "Wishlist/Bad $($case[0]).md"
     Write-Note $ref ($idea -replace 'systems: \[news\]', "systems: [bad$($case[0])]")
     Triage $ref
@@ -191,6 +197,14 @@ kept
   Check "plan: missing plan folder -> needs you, no container" ($n -match '(?m)^status: open$' -and $n -match 'needs you: plan folder Nowhere not found' -and
     @(Calls | Where-Object step -eq 'plan').Count -eq $planCalls -and (Alerts 'Needs you: Lost').Count -eq 1)
 
+  # --- a new system's id must be a plain name (it becomes a folder and registry cell) ---
+  Write-Note 'Wishlist/Spaced.md' ($idea -replace 'systems: \[news\]', 'systems: [my news]')
+  Triage 'Wishlist/Spaced.md'
+  $out = Run $good
+  $n = Note 'Wishlist/Spaced.md'
+  Check "plan: a system id with a space -> needs you, no container" ($n -match '(?m)^status: open$' -and
+    $n -match "needs you: the system id 'my news' may only use letters, digits, \., _ and -" -and
+    @(Calls | Where-Object step -eq 'plan').Count -eq $planCalls -and (Alerts 'Needs you: Spaced').Count -eq 1)
 
   # --- the bot may not create projects (403) -------------------------------------------
   Invoke-RestMethod -Method Post "$($plane.Url)/_deny_project_create" -ContentType 'application/json' -Body '{"on": true}' | Out-Null
@@ -567,6 +581,8 @@ kept
   }
   SetAll 'Done' 'Proposed' 'Proposed' 'Done' 'Needs you' 'Approved'
   Check "chain: Build plan Approved -> chain runs" ((Next) -eq 'NB-3')
+  SetAll 'Done' 'Cancelled' 'Proposed' 'Done' 'Needs you' 'Approved'
+  Check "chain: a Cancelled item is skipped, the next one runs" ((Next) -eq 'NB-4')
 
   Check "builds: Get-Builds finds NB, skips projects without a Build plan" (
     @(Get-Builds | ForEach-Object { $_.Proj.identifier }) -contains 'NB' -and @(Get-Builds | ForEach-Object { $_.Proj.identifier }) -notcontains 'ALP')
@@ -586,10 +602,12 @@ kept
   Api5 PATCH "/projects/$($gp.id)/issues/$($gi.id)/" @{ name = 'Deploy + Release gate'; labels = @() } | Out-Null
   Check "complete: Gate missing (label removed) -> not finished" ($null -eq (Get-Build (Proj 'NB')).Gate -and @(Complete-Builds).Count -eq 0 -and (NbState 1) -eq 'In review')
   Api5 PATCH "/projects/$($gp.id)/issues/$($gi.id)/" @{ labels = @(@($gp.labels | Where-Object name -eq 'release-gate')[0].id) } | Out-Null
-  SetAll 'Done' 'Done' 'Done' 'Done' 'Done'
+  SetAll 'Done' 'Done' 'Done' 'Done' 'Cancelled'
+  Check "complete: a Cancelled Gate does not finish the build" (@(Complete-Builds).Count -eq 0 -and (NbState 1) -eq 'In review')
+  SetAll 'Done' 'Cancelled' 'Done' 'Done' 'Done'
   $al = @(Complete-Builds)
   $nn = Note 'Wishlist/News.md'
-  Check "complete: all Done incl. Gate -> Build plan Done, alert, note done" (
+  Check "complete: all Done (a Cancelled item counts as done) incl. Gate -> Build plan Done, alert, note done" (
     $al.Count -eq 1 -and $al[0].title -eq 'Build finished: News Bulletin' -and $al[0].click -eq 'https://plane.example.test/ws/browse/NB-1/' -and
     $al[0].msg -match 'NB' -and (NbState 1) -eq 'Done' -and (NbComments 1) -match 'build finished' -and
     $nn -match '(?m)^status: done$' -and $nn -match 'build finished: NB')

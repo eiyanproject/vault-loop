@@ -159,6 +159,10 @@ exit 0
       $seen[$id] = $true
       $order += @{ id = $id; start = ($o.start -eq $true); reason = "$($o.reason)".Trim() }
     }
+    # An order with entries but no valid id is a failed run, not an empty plan.
+    if (@($plan.order | Where-Object { $null -ne $_ }).Count -and -not $order.Count) {
+      throw "none of the planner's $(@($plan.order | Where-Object { $null -ne $_ }).Count) ids is an open item in the snapshot"
+    }
     $summary = "$($plan.summary)".Trim()
     if (-not $summary) { $summary = "$($order.Count) items ranked." }
 
