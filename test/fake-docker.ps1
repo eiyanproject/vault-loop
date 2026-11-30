@@ -12,6 +12,8 @@
 #   $env:FAKE_PR_URL           the URL the "publish" step reports (default https://github.com/o/alpha/pull/7)
 #   $env:FAKE_PLAN             the "plan" step copies this roadmap file to /job/roadmap.json
 #                              (and keeps /job/prompt.md and /job/idea.md in last-plan\)
+#   $env:FAKE_PLANDAY          the "plan-day" step copies this file to /job/plan.json (nothing when unset: a failed run)
+#                              (and keeps /job/snapshot.json and /job/prompt.md in last-planday\)
 #
 # calls.log gets one JSON line per call: the step, the -e names (never values),
 # the mounts (ro: the ones mounted read-only), and whether any argument contained a secret's value.
@@ -125,6 +127,14 @@ switch ($step) {
     foreach ($f in 'prompt.md', 'idea.md') { if (Test-Path (HostPath "/job/$f")) { Copy-Item (HostPath "/job/$f") (Join-Path $keep $f) -Force } }
     if ($env:FAKE_PLAN) { Copy-Item $env:FAKE_PLAN (HostPath '/job/roadmap.json') -Force }
     Put '/job/claude.json' (@{ type = 'result'; subtype = 'success'; is_error = $false; result = 'planned'; session_id = 'sess-plan' } | ConvertTo-Json)
+    exit 0
+  }
+  'plan-day' {
+    $keep = Join-Path $root 'last-planday'
+    New-Item -ItemType Directory -Force -Path $keep | Out-Null
+    foreach ($f in 'prompt.md', 'snapshot.json') { if (Test-Path (HostPath "/job/$f")) { Copy-Item (HostPath "/job/$f") (Join-Path $keep $f) -Force } }
+    if ($env:FAKE_PLANDAY) { Copy-Item $env:FAKE_PLANDAY (HostPath '/job/plan.json') -Force }
+    Put '/job/claude.json' (@{ type = 'result'; subtype = 'success'; is_error = $false; result = 'planned the day'; session_id = 'sess-planday' } | ConvertTo-Json)
     exit 0
   }
   'create-repo' {

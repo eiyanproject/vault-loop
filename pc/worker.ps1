@@ -74,6 +74,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'loop-common.ps1')
 . (Join-Path $PSScriptRoot 'standards.ps1')
 . (Join-Path $PSScriptRoot 'builds.ps1')
+. (Join-Path $PSScriptRoot 'planner.ps1')
 
 # The inbox vault's ticket folders (docs/PHASE1.md section 2). Same list as the n8n workflow.
 $LoopFolders = @('Errors', 'Improvements', 'Housekeeping', 'Wishlist')
@@ -929,12 +930,25 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
   $started = Get-Date
   $handled = 0
   $codedThisRun = $false
+  # The daily planner, before any job is claimed. It is not a coding job: no cap, no
+  # $codedThisRun, and a failure never stops the run.
+  try {
+    if (Test-PlanDayDue (Get-State) (Get-PlanNow)) {
+      Log 'plan-day: due'
+      $pd = Invoke-PlanDay
+      Log "  -> $($pd.status): $($pd.detail)"
+      if ($pd.alert) { Send-Alert $pd.alert }
+    }
+  } catch { Log "  (the daily planner failed: $($_.Exception.Message))" }
   while ($handled -lt $MaxJobs -and ((Get-Date) - $started).TotalSeconds -lt $MaxSeconds) {
     # At most one coding job per run, and none while capped or paused: those
     # stay queued, and the other kinds still go through.
     $block = if ($codedThisRun) { 'one coding job per run' } else { Get-CodingBlock }
     # Merges use no Claude, so they go through while coding is capped or paused.
-    $next = if ($block) { Invoke-Queue 'next' @{ kinds = @('triage', 'scan', 'plane-merge') } } else { Invoke-Queue 'next' @{} }
+    # The planner needs Claude, so plan-day waits only for a usage-limit pause, not for the cap.
+    $kinds = @('triage', 'scan', 'plane-merge')
+    if ([long](Get-State).pausedUntil -le [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) { $kinds += 'plan-day' }
+    $next = if ($block) { Invoke-Queue 'next' @{ kinds = $kinds } } else { Invoke-Queue 'next' @{} }
     $job = $next.job
     if (-not $job) {
       if ($block -and -not $codedThisRun) { Write-Host "Coding jobs wait: $block." }   # not logged: it would repeat every 2 minutes
@@ -949,6 +963,7 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
         'scan'       { Invoke-Scan }
         'plane-item' { $codedThisRun = $true; Invoke-Coding $job }
         'plane-merge' { Invoke-Merge $job }
+        'plan-day'   { Invoke-PlanDay }
         default      { @{ status = 'failed'; detail = "unknown job kind '$($job.kind)'" } }
       }
     } catch {
