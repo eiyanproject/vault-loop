@@ -233,6 +233,9 @@ try {
         $lines.Insert($after + 1, $newLine); $fmEnd++
       }
     }
+    # One line in the note, however long or multi-line the reason (the full text goes in Plane).
+    $loopLine = ($loopLine -replace '\s+', ' ').Trim()
+    if ($loopLine.Length -gt 300) { $loopLine = $loopLine.Substring(0, 300).TrimEnd() + '... (full text in Plane)' }
     $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm'
     $loopAt = -1
     for ($i = $fmEnd + 1; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^##\s+Loop\s*$') { $loopAt = $i; break } }

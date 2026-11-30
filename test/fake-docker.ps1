@@ -90,7 +90,7 @@ switch ($step) {
       'conflict' { Write-Output 'the PR has conflicts with its base branch'; exit 5 }
       'checks'   { Write-Output '1 check(s) failed on the PR'; exit 6 }
       'closed'   { Write-Output 'the PR was closed without merging'; exit 7 }
-      default    { Write-Output 'HTTP 502: bad gateway'; exit 1 }
+      default    { Write-Output "HTTP 502: bad gateway`nsecond line of the error`n  third line"; exit 1 }
     }
   }
   'publish' {

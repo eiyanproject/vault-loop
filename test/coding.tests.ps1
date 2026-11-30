@@ -269,8 +269,11 @@ try {
   $out = RunMerge 'ok'
   Check "not in Merge: skipped, nothing merged" ((StateOf 'ALP' $iW.sequence_id) -eq 'In review' -and @(Merges).Count -eq $before -and @(Jobs | Where-Object ref -eq $iW.id)[0].detail -match 'not Merge')
 
-  $iF2 = MergeItem 'GitHub down' 'https://github.com/o/alpha/pull/12' $null
+  Write-Note 'Improvements/Down.md' "---`ntype: improvement`nstatus: in-review`nsystems: [alpha]`n---`n# Down`n"
+  $iF2 = MergeItem 'GitHub down' 'https://github.com/o/alpha/pull/12' 'Improvements/Down.md'
   $out = RunMerge 'crash'
+  $loop = @((((Note 'Improvements/Down.md') -split '(?m)^## Loop')[-1]) -split "`n" | Where-Object { $_.Trim() })
+  Check "merge step fails: the note's Loop entry is one line" ($loop.Count -eq 1 -and $loop[0] -match 'bad gateway second line of the error third line')
   Check "merge step fails: job failed, Needs you with the error" (@(Jobs | Where-Object ref -eq $iF2.id)[0].status -eq 'failed' -and (StateOf 'ALP' $iF2.sequence_id) -eq 'Needs you' -and @((Item 'ALP' $iF2.sequence_id).comments | Where-Object comment_html -match 'bad gateway').Count -eq 1)
 } finally {
   foreach ($f in $plane, $n8n) { Stop-Process -Id $f.Proc.Id -Force -ErrorAction SilentlyContinue }
