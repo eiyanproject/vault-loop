@@ -24,6 +24,10 @@
 
   Triage uses no AI; only plane-item jobs run Claude Code.
 
+  After the jobs, the dispatcher (pc\planner.ps1) retries pending auto-merges, finishes
+  completed builds, remembers items in Needs you, and may start one item (the planner's
+  top startable one or a build's next item) by moving it to Approved, within the cap.
+
   Everything it keeps is in -ConfigDir (default ~\.vault-loop):
     config.json    n8n and Plane addresses, workspace, inbox vault path
     worker-token   n8n's worker token (from the n8n host's TOKEN_FILE)
@@ -615,6 +619,7 @@ try {
     $f = Find-PlaneItem "$($job.ref)"
     if (-not $f) { return @{ status = 'done'; detail = "Plane item $($job.ref) not found (deleted?)" } }
     $proj = $f.proj; $item = $f.item; $key = $f.key; $itemUrl = $f.url
+    $script:mergeTried["$($item.id)"] = $true   # the dispatcher retries pending merges not tried this run
     $pending = (Get-State).pendingMerges
     $since = if ($pending -and $pending.ContainsKey("$($item.id)")) { [long]$pending["$($item.id)"] } else { $null }
     # Plane's webhook for the worker's own move to Merge queues a plane-merge job too:
@@ -930,6 +935,7 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
   $started = Get-Date
   $handled = 0
   $codedThisRun = $false
+  $mergeTried = @{}
   # The daily planner, before any job is claimed. It is not a coding job: no cap, no
   # $codedThisRun, and a failure never stops the run.
   try {
@@ -996,6 +1002,10 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
     }
   }
   if ($handled -eq 0) { Write-Host 'Queue empty.' }
+  # The dispatcher (pc\planner.ps1): pending auto-merges, finished builds, the items you
+  # stopped, then at most one new start. A failure never fails the run.
+  try { foreach ($a in @(Invoke-Dispatch)) { Send-Alert $a } }
+  catch { Log "  (the dispatcher failed: $($_.Exception.Message))" }
 } finally {
   if ($lock) { $lock.Dispose() }
 }

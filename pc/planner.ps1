@@ -195,3 +195,181 @@ exit 0
     }
   }
 }
+
+# --- The dispatcher (design sections 3, 5 and 6; no AI) -------------------------------------
+# Every worker run, after the job loop: retry pending auto-merges, finish completed builds,
+# remember the items the owner stopped, then start at most one item by moving it to Approved
+# (Plane's webhook queues its job; the dispatcher never runs coding itself).
+
+$PriorityRank = @{ urgent = 0; high = 1; medium = 2; low = 3; none = 4 }
+$GateName = 'Deploy + Release gate'
+
+# config autoStart: which kinds of item may start on their own.
+function Get-AutoStart() {
+  if ($cfg.PSObject.Properties.Name -contains 'autoStart' -and $null -ne $cfg.autoStart) { return @($cfg.autoStart | ForEach-Object { "$_".ToLower() }) }
+  return @('error', 'urgent', 'core', 'build')
+}
+
+# The autoStart kinds of an ordinary item: an incident is an error; then its priority.
+function Get-StartKinds([string]$priority, [string[]]$labels) {
+  $k = @()
+  if (@($labels) -contains 'incident') { $k += 'error' }
+  switch ($priority) { 'urgent' { $k += 'urgent' } 'high' { $k += 'core' } 'medium' { $k += 'should' } 'low' { $k += 'nice' } }
+  return $k
+}
+
+function Get-PriorityRank([string]$p) { if ($PriorityRank.ContainsKey($p)) { $PriorityRank[$p] } else { 4 } }
+
+# Every item in every project, read now: id -> @{ proj; item; state; labels }.
+function Get-ItemIndex() {
+  $ix = @{}
+  foreach ($p in @(Get-All '/projects/')) {
+    $sn = Get-StateNames $p
+    $ln = @{}; foreach ($l in @(Get-All "/projects/$($p.id)/labels/")) { $ln["$($l.id)"] = "$($l.name)" }
+    foreach ($i in @(Get-All "/projects/$($p.id)/issues/")) {
+      $ix["$($i.id)"] = @{ proj = $p; item = $i; state = $sn["$($i.state)"]
+                           labels = @(@($i.labels) | ForEach-Object { $ln["$(if ($_ -is [string]) { $_ } else { $_.id })"] } | Where-Object { $_ }) }
+    }
+  }
+  return $ix
+}
+
+# state.stopped from what Plane shows now. Who moved an item can't be told reliably, so every
+# item in Needs you counts as stopped (decision items and the Gate start there by design and
+# are left out); an id leaves the list when its item is Proposed, Approved or Done again.
+function Update-Stopped($ix) {
+  $s = Get-State
+  $old = @($s.stopped | Where-Object { $_ } | ForEach-Object { "$_" })
+  $list = [System.Collections.Generic.List[string]]::new()
+  foreach ($x in $old) { if (-not $list.Contains($x)) { $list.Add($x) } }
+  foreach ($id in $ix.Keys) {
+    $e = $ix[$id]
+    if ($e.state -eq 'Needs you') {
+      if (@($e.labels) -notcontains 'decision' -and "$($e.item.name)" -ne $GateName -and -not $list.Contains($id)) { $list.Add($id) }
+    } elseif ($e.state -in 'Proposed', 'Approved', 'Done') { [void]$list.Remove($id) }
+  }
+  $new = @($list)
+  if (($old -join ',') -ne ($new -join ',')) { $s.stopped = $new; Save-State $s }
+  return $new
+}
+
+# The candidates in the order they would start: plan.json's startable items in the planner's
+# order, with each build's next item (Get-BuildNext) placed by its Build plan's priority after
+# every candidate of higher priority (so before core work when the Build plan is High).
+# Items of build projects come only from the chain: an item with no Module waits for the owner.
+# Each: @{ id; key; kind = planner|build; rank; comment }. The item is re-read before starting.
+function Get-DispatchCandidates($plan, $builds, $state, $ix = $null) {
+  if ($null -eq $ix) { $ix = Get-ItemIndex }
+  $allow = @(Get-AutoStart)
+  $stopped = @($state.stopped | Where-Object { $_ } | ForEach-Object { "$_" })
+  $buildProj = @{}; foreach ($b in @($builds)) { $buildProj["$($b.Proj.id)"] = $true }
+  $out = [System.Collections.Generic.List[object]]::new()
+  $seen = @{}
+  foreach ($o in @($plan.order | Where-Object { $null -ne $_ })) {
+    $id = "$($o.id)"
+    if ($o.start -ne $true -or $seen.ContainsKey($id)) { continue }
+    $e = $ix[$id]
+    if (-not $e -or $buildProj.ContainsKey("$($e.proj.id)")) { continue }
+    if ($e.state -ne 'Proposed' -or $stopped -contains $id) { continue }
+    if (@($e.labels | Where-Object { $_ -in 'build-plan', 'decision' }).Count -or "$($e.item.name)" -eq $GateName) { continue }
+    if (-not @(Get-StartKinds "$($e.item.priority)" $e.labels | Where-Object { $allow -contains $_ }).Count) { continue }
+    $seen[$id] = $true
+    $out.Add(@{ id = $id; key = "$($e.proj.identifier)-$($e.item.sequence_id)"; kind = 'planner'; rank = (Get-PriorityRank "$($e.item.priority)")
+                comment = "vault-loop: started by the planner: $($o.reason)" })
+  }
+  if ($allow -contains 'build') {
+    foreach ($b in @($builds)) {
+      $n = $null
+      try { $n = Get-BuildNext $b ([string[]]$stopped) } catch { Log "  (dispatch: could not read the chain of $($b.Proj.identifier): $($_.Exception.Message))" }
+      if (-not $n) { continue }
+      $e = $ix["$($n.id)"]
+      if (-not $e -or $e.state -ne 'Proposed') { continue }   # Approved: it has started already
+      $c = @{ id = "$($n.id)"; key = "$($b.Proj.identifier)-$($n.sequence_id)"; kind = 'build'; rank = (Get-PriorityRank "$($b.Plan.priority)")
+              comment = "vault-loop: started by the build chain: next item of $("$($b.Plan.name)" -replace '^Build plan:\s*', '')" }
+      # After every higher-priority candidate, and after builds of the same priority already placed.
+      $at = 0
+      for ($k = 0; $k -lt $out.Count; $k++) {
+        if ($out[$k].rank -lt $c.rank -or ($out[$k].kind -eq 'build' -and $out[$k].rank -le $c.rank)) { $at = $k + 1 }
+      }
+      $out.Insert($at, $c)
+    }
+  }
+  return @($out)
+}
+
+# Starts one candidate: re-reads it from Plane and starts it only if it is still Proposed.
+# Approved and label planner (the item's other labels kept) in one change, then the comment.
+function Start-DispatchItem($c) {
+  $f = Find-PlaneItem "$($c.id)"
+  if (-not $f -or $f.state -ne 'Proposed') {
+    Log "  dispatch: $($c.key) is $(if ($f) { "'$($f.state)'" } else { 'gone' }) now, not Proposed: skipped"
+    return $false
+  }
+  $approved = @(Get-All "/projects/$($f.proj.id)/states/") | Where-Object { $_.name -eq 'Approved' } | Select-Object -First 1
+  if (-not $approved) { Log "  dispatch: $($f.key)'s project has no Approved state: skipped"; return $false }
+  $body = @{ state = $approved.id }
+  $pl = @(Get-All "/projects/$($f.proj.id)/labels/") | Where-Object { $_.name -eq 'planner' } | Select-Object -First 1
+  if ($pl) {
+    $body.labels = @(@(@($f.item.labels) | Where-Object { $_ } | ForEach-Object { if ($_ -is [string]) { $_ } else { "$($_.id)" } }) + "$($pl.id)" | Select-Object -Unique)
+  } else { Log "  (dispatch: $($f.proj.identifier) has no planner label)" }
+  Invoke-Plane PATCH "/projects/$($f.proj.id)/issues/$($f.item.id)/" $body | Out-Null
+  $s = Get-State; $s.lastDispatch = "$($f.item.id)"; Save-State $s
+  try { Add-ItemComment $f.proj $f.item $c.comment } catch { Log "  (could not comment on $($f.key): $($_.Exception.Message))" }
+  Log "  dispatch: started $($f.key) ($($c.kind)): $($c.comment -replace '^vault-loop:\s*', '')"
+  return $true
+}
+
+# Why nothing may start this run, or $null.
+function Get-DispatchBlock($ix) {
+  if ($script:codedThisRun) { return 'a coding job ran this run' }
+  $block = Get-CodingBlock
+  if ($block) { return $block }
+  $q = Invoke-Queue 'peek' @{ kinds = @('plane-item') }
+  if ([int]$q.queued + [int]$q.running -gt 0) { return "a coding job is queued or running ($([int]$q.queued) queued, $([int]$q.running) running)" }
+  # The item started last must have left Approved (its job was taken) before another starts,
+  # so a lost webhook can't let starts pile up past the cap.
+  $last = "$((Get-State).lastDispatch)"
+  if ($last -and $ix.ContainsKey($last) -and $ix[$last].state -eq 'Approved') {
+    return "waiting for $($ix[$last].proj.identifier)-$($ix[$last].item.sequence_id), started earlier, to be taken"
+  }
+  return $null
+}
+
+# The four steps; each is wrapped, so one failure doesn't stop the others. Returns the alerts.
+function Invoke-Dispatch() {
+  $alerts = @()
+  # 1. auto-merges whose checks were still running (Invoke-Merge times them out and clears them)
+  try {
+    $pm = (Get-State).pendingMerges
+    foreach ($id in @(if ($pm) { @($pm.Keys) })) {
+      if ($script:mergeTried -and $script:mergeTried.ContainsKey("$id")) { continue }
+      try {
+        $r = Invoke-Merge @{ ref = "$id" } -Auto
+        Log "  pending merge ${id}: $($r.status): $($r.detail)"
+        if ($r.alert) { $alerts += , $r.alert }
+      } catch { Log "  (pending merge $id failed: $($_.Exception.Message))" }
+    }
+  } catch { Log "  (dispatch: pending merges failed: $($_.Exception.Message))" }
+  # 2. builds whose items and Gate are all Done
+  try { foreach ($a in @(Complete-Builds)) { $alerts += , $a } } catch { Log "  (dispatch: completing builds failed: $($_.Exception.Message))" }
+  # 3. the owner's stops
+  $ix = $null
+  try { $ix = Get-ItemIndex; $null = Update-Stopped $ix } catch { Log "  (dispatch: reading the items failed, so nothing starts: $($_.Exception.Message))"; $ix = $null }
+  # 4. at most one start
+  if ($null -ne $ix) {
+    try {
+      $why = Get-DispatchBlock $ix
+      if ($why) { Write-Host "Nothing started: $why." }   # not logged: it would repeat every 2 minutes
+      else {
+        $pp = Join-Path $ConfigDir 'plan.json'
+        $plan = $null
+        if (Test-Path $pp) { try { $plan = Get-Content -Raw $pp | ConvertFrom-Json } catch { Log "  (dispatch: plan.json unreadable: $($_.Exception.Message))" } }
+        if (-not $plan) { $plan = [pscustomobject]@{ order = @() } }
+        $started = $false
+        foreach ($c in @(Get-DispatchCandidates $plan @(Get-Builds) (Get-State) $ix)) { if (Start-DispatchItem $c) { $started = $true; break } }
+        if (-not $started) { Write-Host 'Nothing to start.' }
+      }
+    } catch { Log "  (dispatch: starting an item failed: $($_.Exception.Message))" }
+  }
+  return $alerts
+}

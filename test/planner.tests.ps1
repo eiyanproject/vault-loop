@@ -61,11 +61,12 @@ try {
   foreach ($t in @(@('worker-token', $workerToken), @('plane-token', $planeToken), @('claude-token', $claudeToken), @('github-token', $ghToken), @('ntfy-token', 'tn-x'))) {
     Set-Content -Path (Join-Path $cfgDir $t[0]) -Value $t[1] -NoNewline
   }
-  function Set-Config([string]$planNow) {
-    @{ n8nUrl = $n8n.Url; planeUrl = $plane.Url; planeWebUrl = 'https://plane.example.test'; workspace = 'ws'; vault = $vault
+  function Set-Config([string]$planNow, [string[]]$autoStart = $null) {
+    $c = @{ n8nUrl = $n8n.Url; planeUrl = $plane.Url; planeWebUrl = 'https://plane.example.test'; workspace = 'ws'; vault = $vault
        registry = 'Systems.md'; docker = (Join-Path $root 'test\fake-docker.ps1'); maxCodingPerDay = 3; vaultsRoot = $dir
-       ntfyUrl = "$($n8n.Url)/ntfy/topic"; planNow = $planNow; standards = $stdDir } |
-      ConvertTo-Json | Set-Content -Path (Join-Path $cfgDir 'config.json') -Encoding utf8
+       ntfyUrl = "$($n8n.Url)/ntfy/topic"; planNow = $planNow; standards = $stdDir }
+    if ($null -ne $autoStart) { $c.autoStart = @($autoStart) }
+    $c | ConvertTo-Json | Set-Content -Path (Join-Path $cfgDir 'config.json') -Encoding utf8
   }
   $env:FAKE_DOCKER_ROOT = $dockerRoot
   $wk = @('-NoProfile', '-File', (Join-Path $root 'pc\worker.ps1'), '-ConfigDir', $cfgDir)
@@ -189,6 +190,149 @@ try {
   $null = RunWorker $good
   Check "planner: cap reached -> still planned, not counted in the cap" (@(PlanCalls).Count -eq 5 -and @((StateJson).codingStarts).Count -eq 3 -and
     @(Jobs | Where-Object { $_.kind -eq 'plan-day' -and $_.ref -eq 'now2' })[0].status -eq 'done')
+
+  # === The dispatcher (Task 10) ================================================================
+  # Two more registry projects: GAM gets a Build plan with an empty Module, DEL a Module but no
+  # Build plan (Review Focus 4).
+  Write-Note 'Systems.md' @'
+## For the loop
+
+| System | Name | Repo | Plane project | Vault |
+|---|---|---|---|---|
+| alpha | Alpha | `o/alpha` | `ALP` | - |
+| news | News Bulletin | `o/news-bulletin` | `NB` | - |
+| gamma | Gamma | `o/gamma` | `GAM` | - |
+| delta | Delta | `o/delta` | `DEL` | - |
+'@
+  $env:PLANE_API_TOKEN = $planeToken
+  & pwsh -NoProfile -File (Join-Path $root 'pc\setup-plane.ps1') -Registry (Join-Path $vault 'Systems.md') -BaseUrl $plane.Url -Workspace ws -Member loop-bot -Apply *> $null
+  Remove-Item Env:\PLANE_API_TOKEN
+  function ProjOf($x) { @((Dump).projects | Where-Object { @($_.issues | ForEach-Object { $_.id }) -contains $x.id })[0] }
+  function SetSt($x, [string]$name) {
+    $p = ProjOf $x
+    Api PATCH "/projects/$($p.id)/issues/$($x.id)/" @{ state = @($p.states | Where-Object name -eq $name)[0].id } | Out-Null
+  }
+  function Info($x) {
+    $p = ProjOf $x; $i = @($p.issues | Where-Object id -eq $x.id)[0]
+    [pscustomobject]@{ State = @($p.states | Where-Object id -eq $i.state)[0].name
+                       Labels = @(@($i.labels) | ForEach-Object { $l = $_; @($p.labels | Where-Object id -eq $l)[0].name })
+                       Comments = [System.Net.WebUtility]::HtmlDecode((@($i.comments) | ForEach-Object { $_.comment_html }) -join ' ') }
+  }
+  function StartedCount { @((Dump).projects | ForEach-Object { $_.issues } | Where-Object { ((@($_.comments) | ForEach-Object { $_.comment_html }) -join ' ') -match 'started by the (planner|build chain)' }).Count }
+  function PutPlan([object[]]$items) {
+    $o = @($items | ForEach-Object { @{ id = $_.id; start = $true; reason = "why $($_.name)" } })
+    [System.IO.File]::WriteAllText($planJson, (@{ date = '2026-12-05'; order = $o; summary = 'x' } | ConvertTo-Json -Depth 5), $u8)
+  }
+  function RunDispatch([string[]]$extra = @()) { Remove-Item Env:\FAKE_PLANDAY -ErrorAction SilentlyContinue; & pwsh @wk @extra 2>&1 | Out-String }
+  function Stopped { @((StateJson).stopped | Where-Object { $_ }) }
+
+  # Everything from the planner tests is Done; the NB build continues in a new Module.
+  foreach ($ident in 'ALP', 'NB') { foreach ($i in @((Proj $ident).issues)) { SetSt $i 'Done' } }
+  SetSt $bp 'In review'
+  $u1 = NewItem 'ALP' 'Urgent fix' 'Proposed' 'urgent'
+  $k1 = NewItem 'ALP' 'Core work' 'Proposed' 'high'
+  $m1 = NewItem 'ALP' 'Should work' 'Proposed' 'medium'
+  $l1 = NewItem 'ALP' 'Nice work' 'Proposed' 'low'
+  $o1 = NewItem 'ALP' 'Owner approved' 'Approved' 'high'
+  $loose = NewItem 'NB' 'Loose idea' 'Proposed' 'urgent'
+  $b1 = NewItem 'NB' 'Build step 1' 'Proposed' 'none'
+  $b2 = NewItem 'NB' 'Build step 2' 'Proposed' 'none'
+  $b3 = NewItem 'NB' 'Build step 3' 'Proposed' 'none'
+  $mod2 = Api POST "/projects/$($nb.id)/modules/" @{ name = 'Phase 2'; description = 'More.' }
+  Api POST "/projects/$($nb.id)/modules/$($mod2.id)/module-issues/" @{ issues = @($b1.id, $b2.id, $b3.id) } | Out-Null
+  $gam = Proj 'GAM'
+  $null = NewItem 'GAM' 'Build plan: Gamma' 'Approved' 'medium' @('build-plan')
+  $null = Api POST "/projects/$($gam.id)/modules/" @{ name = 'Empty'; description = 'Nothing yet.' }
+  $del = Proj 'DEL'
+  $d1 = NewItem 'DEL' 'Delta thing' 'Proposed' 'high'
+  $modD = Api POST "/projects/$($del.id)/modules/" @{ name = 'Loose module'; description = 'No build.' }
+  Api POST "/projects/$($del.id)/modules/$($modD.id)/module-issues/" @{ issues = @($d1.id) } | Out-Null
+  PutState @{ codingStarts = @(); pausedUntil = 0; lastPlanDay = '2026-12-05' }
+  Set-Config '2026-12-05T12:00:00'
+  $base = StartedCount
+
+  # A: the no-Module item and the owner's own Approved item come first in the plan; should/nice
+  # are not allowed; core k1 is the top startable item, ahead of urgent u1 (the planner's order).
+  PutPlan @($loose, $o1, $m1, $k1, $u1, $l1)
+  $out = RunDispatch
+  $i = Info $k1
+  Check "dispatch: starts the top startable item" ($i.State -eq 'Approved' -and $i.Labels -contains 'planner' -and $i.Comments -match 'vault-loop: started by the planner: why Core work')
+  Check "dispatch: one per run" ((StartedCount) -eq $base + 1 -and (Info $u1).State -eq 'Proposed' -and (Info $b1).State -eq 'Proposed')
+  $i = Info $loose
+  Check "dispatch: an item with no Module in a build project is never auto-started" ($i.State -eq 'Proposed' -and $i.Comments -notmatch 'started by')
+  $i = Info $o1
+  Check "dispatch: owner-approved jobs unaffected" ($i.State -eq 'Approved' -and $i.Labels -notcontains 'planner' -and -not $i.Comments)
+  Check "dispatch: build with no Build plan / empty module -> skipped, others still dispatched" (
+    (Info $d1).State -eq 'Proposed' -and (Info $k1).State -eq 'Approved' -and $out -notmatch 'dispatch(er)? failed|could not read the build')
+
+  # B: capped
+  SetSt $k1 'Done'
+  $n = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  $s = StateJson; $s.codingStarts = @($n, $n, $n); PutState $s
+  $null = RunDispatch
+  Check "dispatch: nothing when capped" ((StartedCount) -eq $base + 1 -and (Info $u1).State -eq 'Proposed')
+
+  # C: a plane-item job waits in the queue (the run stopped at -MaxJobs before taking it)
+  $s = StateJson; $s.codingStarts = @(); PutState $s
+  Enq 'plane-item' 'owner-job'
+  $null = RunDispatch @('-MaxJobs', '0')
+  Check "dispatch: nothing while a plane-item job is queued" ((StartedCount) -eq $base + 1 -and (Info $u1).State -eq 'Proposed' -and
+    @(Jobs | Where-Object { $_.kind -eq 'plane-item' -and $_.status -eq 'queued' }).Count -eq 1)
+  $null = RunDispatch   # the worker takes the job (item not found -> done) and starts nothing after a coding job
+  Check "dispatch: nothing after a coding job ran this run" ((StartedCount) -eq $base + 1 -and
+    @(Jobs | Where-Object { $_.kind -eq 'plane-item' -and $_.status -eq 'queued' }).Count -eq 0)
+
+  # D: the owner stops u1 (Needs you); the build's next item goes instead
+  SetSt $u1 'Needs you'
+  $null = RunDispatch
+  $stop1 = @(Stopped)
+  $ib = Info $b1
+  Check "dispatch: build next item started by the build chain" ($ib.State -eq 'Approved' -and $ib.Labels -contains 'planner' -and
+    $ib.Comments -match 'vault-loop: started by the build chain: next item of News Bulletin')
+  SetSt $u1 'Proposed'; SetSt $b1 'Done'
+  $null = RunDispatch
+  Check "dispatch: stopped id never started; cleared when owner moves it to Proposed" ($stop1 -contains $u1.id -and $ib.State -eq 'Approved' -and
+    (Stopped) -notcontains $u1.id -and (Info $u1).State -eq 'Approved' -and (Info $u1).Comments -match 'started by the planner: why Urgent fix')
+
+  # E/F: should and nice wait unless autoStart is widened (the build is not approved meanwhile)
+  SetSt $u1 'Done'; SetSt $bp 'Proposed'
+  PutPlan @($m1, $l1)
+  $before = StartedCount
+  $null = RunDispatch
+  Check "dispatch: should/nice not started by default" ((StartedCount) -eq $before -and (Info $m1).State -eq 'Proposed' -and (Info $l1).State -eq 'Proposed')
+  Set-Config '2026-12-05T12:00:00' @('error', 'urgent', 'core', 'build', 'should')
+  $null = RunDispatch
+  Check "dispatch: autoStart widened -> should started" ((Info $m1).State -eq 'Approved' -and (Info $l1).State -eq 'Proposed')
+  SetSt $m1 'Done'
+
+  # G: the build (Build plan Medium) goes after urgent work and before medium work
+  SetSt $bp 'In review'
+  $u2 = NewItem 'ALP' 'Urgent two' 'Proposed' 'urgent'
+  $m2 = NewItem 'ALP' 'Should two' 'Proposed' 'medium'
+  PutPlan @($u2, $m2)
+  $null = RunDispatch
+  $firstU2 = (Info $u2).State
+  SetSt $u2 'Done'
+  $null = RunDispatch
+  Check "dispatch: build next item before medium items, after urgent" ($firstU2 -eq 'Approved' -and (Info $b2).State -eq 'Approved' -and (Info $m2).State -eq 'Proposed')
+
+  # H: the owner raises the Build plan to High: the build goes before core work
+  SetSt $b2 'Done'
+  Api PATCH "/projects/$($nb.id)/issues/$($bp.id)/" @{ priority = 'high' } | Out-Null
+  $k2 = NewItem 'ALP' 'Core two' 'Proposed' 'high'
+  PutPlan @($k2, $m2)
+  $null = RunDispatch
+  Check "dispatch: Build plan raised to High -> before core" ((Info $b3).State -eq 'Approved' -and (Info $k2).State -eq 'Proposed')
+
+  # Review Focus 1: Plane says Needs you when the dispatcher re-reads the item -> nothing changes.
+  $script:touched = 0
+  function Find-PlaneItem([string]$id) { @{ proj = @{ id = 'p' }; item = @{ id = $id; labels = @() }; key = 'X-1'; state = 'Needs you' } }
+  function Set-ItemState { $script:touched++ }
+  function Add-ItemComment { $script:touched++ }
+  function Invoke-Plane { $script:touched++ }
+  function Log([string]$m) { }
+  $r = Start-DispatchItem @{ id = 'i-1'; key = 'X-1'; comment = 'vault-loop: started by the planner: x' }
+  Check "dispatch: item moved to Needs you just before -> skipped" ($r -eq $false -and $script:touched -eq 0)
 } finally {
   foreach ($f in $plane, $n8n) { Stop-Process -Id $f.Proc.Id -Force -ErrorAction SilentlyContinue }
   Remove-Item Env:\FAKE_DOCKER_ROOT, Env:\FAKE_PLANDAY -ErrorAction SilentlyContinue
