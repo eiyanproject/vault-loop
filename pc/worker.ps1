@@ -457,10 +457,17 @@ try {
     $q = @("title=$([uri]::EscapeDataString($a.title))", "priority=$($a.priority)", "tags=$($a.tags)")
     if ($a.click) { $q += "click=$([uri]::EscapeDataString($a.click))" }
     $msg = "$($a.msg)"; if ($msg.Length -gt 1500) { $msg = $msg.Substring(0, 1500) + '...' }
-    try {
-      Invoke-RestMethod -Method Post -Uri "$($cfg.ntfyUrl)?$($q -join '&')" -Headers @{ Authorization = "Bearer $tok" } `
-        -Body ([System.Text.Encoding]::UTF8.GetBytes($msg)) -ContentType 'text/plain; charset=utf-8' -TimeoutSec 10 | Out-Null
-    } catch { Log "  (alert failed: $($_.Exception.Message))" }
+    # Two tries: a send through the public hostname has timed out once while the
+    # next one took 2 seconds.
+    for ($try = 1; $try -le 2; $try++) {
+      try {
+        Invoke-RestMethod -Method Post -Uri "$($cfg.ntfyUrl)?$($q -join '&')" -Headers @{ Authorization = "Bearer $tok" } `
+          -Body ([System.Text.Encoding]::UTF8.GetBytes($msg)) -ContentType 'text/plain; charset=utf-8' -TimeoutSec 20 | Out-Null
+        return
+      } catch {
+        if ($try -eq 2) { Log "  (alert failed after 2 tries: $($_.Exception.Message))" } else { Start-Sleep -Seconds 5 }
+      }
+    }
   }
 
   # One step in the agent image. Secrets and values go in as environment
@@ -656,6 +663,18 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
       Update-TicketNote $item @{ status = 'in-review' } "PR for ${key}: [$prUrl]($prUrl) - review and merge it (session ``$sid``)" $prUrl
       return @{ status = 'done'; detail = "${key}: PR $prUrl (session $sid)"; outcome = 'pr'; claude = $cj
                 alert = @{ title = "PR ready: $key"; msg = "$($item.name) - review and merge it"; priority = 'default'; tags = 'white_check_mark'; click = $prUrl } }
+    } catch {
+      # A step failed after the item went to Agent working (clone, push, PR...):
+      # hand it back to you instead of leaving it there.
+      $err = "$($_.Exception.Message)"
+      if ($err.Length -gt 1500) { $err = $err.Substring(0, 1500) + '...' }
+      try {
+        Set-ItemState $proj $item 'Needs you'
+        Add-ItemComment $proj $item "vault-loop: the coding run failed: $err"
+        Update-TicketNote $item @{ status = 'queued' } "needs you on ${key}: the coding run failed (see the Plane comment)" $null
+      } catch { Log "  (could not move $key to Needs you: $($_.Exception.Message))" }
+      return @{ status = 'failed'; detail = "${key}: $err"; outcome = 'error'
+                alert = @{ title = "Coding failed: $key"; msg = $err; priority = 'high'; tags = 'x'; click = $itemUrl } }
     } finally {
       foreach ($fn in 'result.md', 'claude.json', 'prompt.md') { $p = Join-Path $jobDir $fn; if (Test-Path $p) { Copy-Item $p $sessDir -Force } }
       & $docker volume rm -f $vol 2>&1 | Out-Null

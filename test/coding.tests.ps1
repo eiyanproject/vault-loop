@@ -161,6 +161,21 @@ try {
   $out = Run 'error'
   Check "claude error: job failed, item Needs you" ((@(Jobs | Where-Object ref -eq $i6.id)[0].status -eq 'failed') -and (StateOf 'ALP' 5) -eq 'Needs you')
 
+  # A step that throws after Agent working (here the clone) hands the item back.
+  Write-Note 'Improvements/Clone fails.md' "---`ntype: improvement`nstatus: queued`nsystems: [alpha]`n---`n# Clone fails`n"
+  $iF = New-ApprovedItem 'ALP' 'Clone fails' 'Improvements/Clone fails.md'
+  Enqueue $iF.id
+  $env:FAKE_FETCH_FAIL = '1'
+  try { $out = Run 'ok' } finally { Remove-Item Env:\FAKE_FETCH_FAIL -ErrorAction SilentlyContinue }
+  $jF = @(Jobs | Where-Object ref -eq $iF.id)[0]
+  Check "fetch fails: job failed with the error" ($jF.status -eq 'failed' -and $jF.detail -match 'repository not found')
+  Check "fetch fails: item Needs you, not Agent working" ((StateOf 'ALP' $iF.sequence_id) -eq 'Needs you')
+  Check "fetch fails: a comment gives the error" (@((Item 'ALP' $iF.sequence_id).comments | Where-Object comment_html -match 'repository not found').Count -eq 1)
+  $nF = Note 'Improvements/Clone fails.md'
+  Check "fetch fails: note back to queued with a Loop line" ($nF -match '(?m)^status: queued$' -and $nF -match 'the coding run failed')
+  Check "fetch fails: alert names the item" (@(Captures | Where-Object { [uri]::UnescapeDataString($_.query) -match 'title=Coding failed: ALP-' + $iF.sequence_id }).Count -eq 1)
+  Check "fetch fails: no code or publish step ran" (@(Calls | Where-Object step | Select-Object -Last 1)[0].step -eq 'fetch')
+
   # --- one coding job per run --------------------------------------------------------
   $i7 = New-ApprovedItem 'ALP' 'First' $null; $i8 = New-ApprovedItem 'ALP' '二番目の作業' $null
   Enqueue $i7.id; Enqueue $i8.id

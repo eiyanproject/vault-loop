@@ -31,6 +31,7 @@ note (`status: in-review`, `pr: [...]`, a `## Loop` line).
 | Agent asks a question (`NEEDS YOU:` in its summary) | **Needs you**, question as a comment | done |
 | No commits | **Needs you** | done |
 | Claude error | **Needs you**, error as a comment | failed |
+| A step fails (clone, push, opening the PR) | **Needs you**, error as a comment; note back to `queued` | failed |
 | Usage limit hit | back to **Approved** (Plane's webhook re-queues it), comment | failed; coding paused until the reset time Claude gave |
 | System has no repo, or several | **Needs you**, asks which | done, no containers |
 | Item not Approved | unchanged | done, skipped |
@@ -106,7 +107,8 @@ ntfy token that may publish to that topic, asked for at a hidden prompt):
 | The usage limit was hit | Coding paused: usage limit | default |
 | The Claude token has under 30 days left | Renew the Claude token (once a day) | default |
 
-The title goes in the query string, so item names in any language are fine.
+The title goes in the query string, so item names in any language are fine. A
+send gets two tries of 20 seconds; if both fail, the log says `alert failed after 2 tries`.
 
 ## What it keeps
 
@@ -119,7 +121,7 @@ The title goes in the query string, so item names in any language are fine.
 `pwsh -File test\coding.tests.ps1` runs the worker against `test\fake-n8n.py`,
 `test\fake-plane.py` and `test\fake-docker.ps1` (which acts out the three steps):
 the happy path, which step gets which key and that no secret reaches a command
-line or log, needs-you, no commits, errors, two repos, not Approved, one job per
+line or log, needs-you, no commits, errors, a failed clone, two repos, not Approved, one job per
 run, the daily cap and the usage-limit pause. `test/run-n8n.sh` checks n8n's
 `kinds` filter. **Not covered:** a real Claude run, a real clone/push/PR, and
 Plane's real API (checked against Plane 1.5.0's code only). The first live
