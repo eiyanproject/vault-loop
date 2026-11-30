@@ -4,6 +4,7 @@
 #
 #   $env:FAKE_DOCKER_ROOT      where volumes live and calls.log is written
 #   $env:FAKE_AGENT_SCENARIO   what the "code" step does: ok | needsyou | nochange | limit | error
+#                              | slow (runs until `kill <name>`, 30 s at most)
 #   $env:FAKE_FETCH_FAIL       set: the "fetch" step fails like a clone of a missing repo
 #   $env:FAKE_MERGE            what the "merge" step does (see below)
 #
@@ -19,9 +20,14 @@ if ($args[0] -eq 'volume') {
   if ($args[1] -eq 'rm') { Remove-Item -Recurse -Force (Join-Path $root "vols\$name") -ErrorAction SilentlyContinue; Add-Content (Join-Path $root 'calls.log') (@{ removed = $name } | ConvertTo-Json -Compress); exit 0 }
   exit 1
 }
+# `kill <name>`: the running "slow" code step sees the marker and exits like a killed container.
+if ($args[0] -eq 'kill') {
+  Set-Content (Join-Path $root 'killed') "$($args[1])"
+  Add-Content (Join-Path $root 'calls.log') (@{ kill = "$($args[1])" } | ConvertTo-Json -Compress); exit 0
+}
 if ($args[0] -ne 'run') { exit 1 }
 
-$step = ''; $mounts = @{}; $envNames = @(); $secretOnCmd = $false
+$step = ''; $name = ''; $mounts = @{}; $envNames = @(); $secretOnCmd = $false
 $secrets = @($env:GH_TOKEN, $env:CLAUDE_CODE_OAUTH_TOKEN) | Where-Object { $_ }
 for ($i = 1; $i -lt $args.Count; $i++) {
   $a = "$($args[$i])"
@@ -30,9 +36,10 @@ for ($i = 1; $i -lt $args.Count; $i++) {
     '--label' { $i++; if ("$($args[$i])" -match '^vault-loop\.step=(.+)$') { $step = $Matches[1] } }
     '-v' { $i++; $m = [regex]::Match("$($args[$i])", '^(.*):(/[^:]*)$'); $mounts[$m.Groups[2].Value] = $m.Groups[1].Value }
     '-e' { $i++; $envNames += "$($args[$i])" }
+    '--name' { $i++; $name = "$($args[$i])" }
   }
 }
-Add-Content (Join-Path $root 'calls.log') (@{ step = $step; env = $envNames; mounts = @($mounts.Keys | Sort-Object); secretOnCmd = $secretOnCmd } | ConvertTo-Json -Compress)
+Add-Content (Join-Path $root 'calls.log') (@{ step = $step; name = $name; env = $envNames; mounts = @($mounts.Keys | Sort-Object); secretOnCmd = $secretOnCmd } | ConvertTo-Json -Compress)
 # Real bash fails on a script with Windows line endings (`set: -\r: invalid option`).
 if ("$($args[-1])".Contains("`r")) { Write-Output "bash: line 1: set: -`r: invalid option"; exit 2 }
 
@@ -75,6 +82,11 @@ switch ($step) {
       }
       'error' {
         Put '/job/claude.json' (@{ type = 'result'; subtype = 'error_during_execution'; is_error = $true; result = 'boom'; session_id = $sid } | ConvertTo-Json)
+      }
+      'slow' {
+        $marker = Join-Path $root 'killed'
+        for ($t = 0; $t -lt 300 -and -not (Test-Path $marker); $t++) { Start-Sleep -Milliseconds 100 }
+        if (Test-Path $marker) { Remove-Item $marker; exit 137 }
       }
     }
     if ($mounts['/home/node/.claude']) { [System.IO.File]::WriteAllText((Join-Path $mounts['/home/node/.claude'] "$sid.jsonl"), '{}') }

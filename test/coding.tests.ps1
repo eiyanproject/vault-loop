@@ -77,7 +77,7 @@ try {
   function Set-Config([int]$cap) {
     @{ n8nUrl = $n8n.Url; planeUrl = $plane.Url; planeWebUrl = 'https://plane.example.test'; workspace = 'ws'; vault = $vault
        registry = 'Systems.md'; docker = (Join-Path $root 'test\fake-docker.ps1'); maxCodingPerDay = $cap; vaultsRoot = $dir
-       metricsUrls = @("$($n8n.Url)/vmA", "$($n8n.Url)/vmB"); ntfyUrl = "$($n8n.Url)/ntfy/topic" } |
+       metricsUrls = @("$($n8n.Url)/vmA", "$($n8n.Url)/vmB"); ntfyUrl = "$($n8n.Url)/ntfy/topic"; stopPollSeconds = 1 } |
       ConvertTo-Json | Set-Content -Path (Join-Path $cfgDir 'config.json') -Encoding utf8
   }
   Set-Config 10
@@ -186,6 +186,32 @@ try {
   $ja = @(Captures | Where-Object { $_.path -eq '/ntfy/topic' -and $_.body -match '二番目の作業' })
   Check "alert: Japanese item name arrives intact" ($ja.Count -eq 1)
   Check "alert: the renewal reminder only once a day" (@(Captures | Where-Object { [uri]::UnescapeDataString($_.query) -match 'Renew the Claude token' }).Count -eq 1)
+
+  # --- stopping from Plane: Needs you while the code step runs ------------------------
+  Write-Note 'Improvements/Stop me.md' "---`ntype: improvement`nstatus: queued`nsystems: [alpha]`n---`n# Stop me`n"
+  $iS = New-ApprovedItem 'ALP' 'Stop me' 'Improvements/Stop me.md'
+  Enqueue $iS.id
+  $codeBefore = @(Calls | Where-Object step -eq 'code').Count
+  $bg = Start-Job -ScriptBlock {
+    $env:FAKE_DOCKER_ROOT = $using:dockerRoot; $env:FAKE_AGENT_SCENARIO = 'slow'
+    $a = $using:wk; & pwsh @a 2>&1 | Out-String
+  }
+  # The fake code step loops until killed (30 s at most); move the item once it runs.
+  for ($t = 0; $t -lt 300 -and @(Calls | Where-Object step -eq 'code').Count -eq $codeBefore; $t++) { Start-Sleep -Milliseconds 100 }
+  Start-Sleep -Seconds 2
+  Api PATCH "/projects/$((Proj 'ALP').id)/issues/$($iS.id)/" @{ state = (StateId 'ALP' 'Needs you') } | Out-Null
+  $out = $bg | Wait-Job -Timeout 90 | Receive-Job
+  $bg | Remove-Job -Force
+  $jS = @(Jobs | Where-Object ref -eq $iS.id)[0]
+  Check "stop: container killed" (@(Calls | Where-Object { $_.kill -like 'vault-loop-code-*' }).Count -eq 1)
+  Check "stop: job done, says stopped by you" ($jS.status -eq 'done' -and $jS.detail -match 'stopped by you')
+  Check "stop: no publish step ran" (@(Calls | Where-Object step | Select-Object -Last 1)[0].step -eq 'code')
+  Check "stop: item stays Needs you" ((StateOf 'ALP' $iS.sequence_id) -eq 'Needs you')
+  $nS = Note 'Improvements/Stop me.md'
+  Check "stop: note back to queued with a Loop line 'stopped by you'" ($nS -match '(?m)^status: queued$' -and $nS -match 'stopped by you')
+  Check "stop: alert 'Stopped: ALP-n'" (@(Captures | Where-Object { [uri]::UnescapeDataString($_.query) -match "title=Stopped: ALP-$($iS.sequence_id)" }).Count -eq 1)
+  $stS = Get-Content -Raw (Join-Path $cfgDir 'state.json') | ConvertFrom-Json
+  Check "stop: state.json lists the item as stopped" (@($stS.stopped) -contains $iS.id)
 
   # --- the daily cap -----------------------------------------------------------------
   Set-Config 1

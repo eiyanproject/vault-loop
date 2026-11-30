@@ -29,7 +29,8 @@
     plane-token    the bot account's Plane API token
     claude-token   a 1-year Claude subscription token for coding runs (claude setup-token)
     github-token   optional; without it the worker uses `gh auth token`
-    state.json     coding jobs started today, and any usage-limit pause
+    state.json     coding jobs started today, any usage-limit pause, and the
+                   items you stopped (moved to Needs you while coding)
     sessions\      each coding run's Claude Code session and summary, 30 days
     logs\          one file per day, deleted after 14 days
 
@@ -476,16 +477,65 @@ try {
   # One step in the agent image. Secrets and values go in as environment
   # variables named on the command line but valued from this process, so they
   # never appear in a command line or a log.
-  function Invoke-Agent([string]$step, [string[]]$mounts, [hashtable]$envs, [string]$script) {
+  #
+  # With -Watch the container gets a name and runs in a background process; every
+  # stopPollSeconds (default 60) & $Watch is asked, and $true kills the container
+  # (Stopped = $true). The process inherits the environment set here, as before.
+  $stopPollMs = 1000 * $(if ($cfg.stopPollSeconds) { [int]$cfg.stopPollSeconds } else { 60 })
+  $script:agentRuns = 0
+  function Invoke-Agent([string]$step, [string[]]$mounts, [hashtable]$envs, [string]$script, [scriptblock]$Watch = $null) {
     $a = @('run', '--rm', '--label', "vault-loop.step=$step")
+    $name = $null
+    if ($Watch) { $script:agentRuns++; $name = "vault-loop-$step-$PID-$($script:agentRuns)"; $a += @('--name', $name) }
     foreach ($m in $mounts) { $a += @('-v', $m) }
     foreach ($k in $envs.Keys) { $a += @('-e', $k) }
     # A Windows checkout (core.autocrlf) gives the here-strings CRLF; bash needs LF.
     $a += @($image, 'bash', '-lc', ($script -replace "`r", ''))
+    $stopped = $false
     foreach ($k in $envs.Keys) { Set-Item "Env:$k" $envs[$k] }
-    try { $out = & $docker @a 2>&1 | Out-String; $code = $LASTEXITCODE }
+    try {
+      if (-not $Watch) {
+        $out = & $docker @a 2>&1 | Out-String; $code = $LASTEXITCODE
+      } else {
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        # Tests point docker at a .ps1 stand-in.
+        if ($docker -like '*.ps1') {
+          $psi.FileName = (Get-Process -Id $PID).Path
+          foreach ($x in '-NoProfile', '-File', $docker) { $psi.ArgumentList.Add($x) }
+        } else { $psi.FileName = $docker }
+        foreach ($x in $a) { $psi.ArgumentList.Add("$x") }
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $so = $p.StandardOutput.ReadToEndAsync(); $se = $p.StandardError.ReadToEndAsync()
+        while (-not $p.WaitForExit($stopPollMs)) {
+          if (& $Watch) {
+            Log "  stopping ${name}: the owner moved the item to Needs you"
+            & $docker kill $name 2>&1 | Out-Null
+            $stopped = $true
+            # A killed container ends its `docker run`; don't wait forever if it doesn't.
+            if (-not $p.WaitForExit(60000)) { $p.Kill($true) }
+            break
+          }
+        }
+        $p.WaitForExit()
+        $out = $so.Result + $se.Result; $code = $p.ExitCode
+        $p.Dispose()
+      }
+    }
     finally { foreach ($k in $envs.Keys) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } }
-    return [pscustomobject]@{ Code = $code; Out = $out }
+    return [pscustomobject]@{ Code = $code; Out = $out; Stopped = $stopped }
+  }
+
+  # The owner stops a running item by moving it to Needs you: re-read its state
+  # from Plane. A failed read is not a stop.
+  function Test-StoppedByOwner($proj, $item) {
+    try {
+      $r = Invoke-Plane GET "/projects/$($proj.id)/issues/$($item.id)/" -Allow 404
+      if (-not $r -or $r.PSObject.Properties.Name -contains 'HttpAllowed') { return $false }
+      $st = @(Get-All "/projects/$($proj.id)/states/") | Where-Object { $_.id -eq $r.state } | Select-Object -First 1
+      return ($st.name -eq 'Needs you')
+    } catch { Log "  (could not read $($item.id)'s state: $($_.Exception.Message))"; return $false }
   }
 
   function ConvertFrom-Html([string]$h) {
@@ -679,13 +729,22 @@ git rev-parse HEAD > /job/base.txt
 
       $mounts = @("${vol}:/work", "${jobDir}:/job", "${sessDir}:/home/node/.claude")
       if ($vaultDir -and (Test-Path -LiteralPath $vaultDir)) { $mounts += "${vaultDir}:/vault" }
-      $c = Invoke-Agent 'code' $mounts @{ CLAUDE_CODE_OAUTH_TOKEN = $claudeToken } @'
+      # Moving the item to Needs you while this runs stops it (only this step: the
+      # others are short).
+      $c = Invoke-Agent 'code' $mounts @{ CLAUDE_CODE_OAUTH_TOKEN = $claudeToken } -Watch { Test-StoppedByOwner $proj $item } @'
 cd /work/repo
 # 90 minutes at most: n8n marks a job failed after 2 hours without a report
 timeout 90m claude -p "$(cat /job/prompt.md)" --output-format json --dangerously-skip-permissions > /job/claude.json
 echo $? > /job/claude.exit
 exit 0
 '@
+      if ($c.Stopped) {
+        Add-ItemComment $proj $item "vault-loop: stopped by you"
+        Update-TicketNote $item @{ status = 'queued' } "stopped by you" $null
+        $s = Get-State; $s.stopped = @(@($s.stopped | Where-Object { $_ }) + "$($item.id)" | Select-Object -Unique); Save-State $s
+        return @{ status = 'done'; detail = "${key}: stopped by you"; outcome = 'stopped'
+                  alert = @{ title = "Stopped: $key"; priority = 'default'; tags = 'stop_sign' } }
+      }
       if ($c.Code -ne 0) { throw "code step failed to start (exit $($c.Code)): $($c.Out.Trim())" }
       $cjPath = Join-Path $jobDir 'claude.json'
       $cj = if (Test-Path $cjPath) { try { Get-Content -Raw $cjPath | ConvertFrom-Json } catch { $null } } else { $null }
