@@ -198,9 +198,30 @@ kept
   Remove-Item (Join-Path $cfgDir 'state.json') -ErrorAction SilentlyContinue
   $out = Run (Fixture 'denied' $r403)
   $n = Note 'Wishlist/Denied.md'
-  Check "plan: Plane refuses project creation (403) -> needs you with the setup-plane command, nothing created" (
-    $n -match '(?m)^status: open$' -and $n -match 'setup-plane\.ps1' -and $n -match '-Apply' -and -not (Proj 'DEN') -and
-    @((Dump).projects).Count -eq $projCount -and (Alerts 'Needs you: Denied').Count -eq 1)
+  Check "plan: Plane refuses project creation (403) -> needs you: make loop-bot a workspace Admin, nothing created" (
+    $n -match '(?m)^status: open$' -and $n -match 'make loop-bot a workspace Admin in Plane \(Workspace settings -> Members\), then set this note back to ready' -and
+    $n -notmatch 'setup-plane' -and -not (Proj 'DEN') -and @((Dump).projects).Count -eq $projCount -and (Alerts 'Needs you: Denied').Count -eq 1)
+  Invoke-RestMethod -Method Post "$($plane.Url)/_deny_project_create" -ContentType 'application/json' -Body '{"on": false}' | Out-Null
+
+  # --- Plane fails part-way: the note goes to open, no retry wastes a plan run -----------
+  Invoke-RestMethod -Method Post "$($plane.Url)/_fail_module_issues" -ContentType 'application/json' -Body '{"on": true}' | Out-Null
+  $rHalf = Roadmap; $rHalf.identifier = 'HALF'
+  Write-Note 'Wishlist/Half.md' ($idea -replace 'systems: \[news\]', 'systems: [half]')
+  Triage 'Wishlist/Half.md'
+  Remove-Item (Join-Path $cfgDir 'state.json') -ErrorAction SilentlyContinue
+  $out = Run (Fixture 'half' $rHalf)
+  Invoke-RestMethod -Method Post "$($plane.Url)/_fail_module_issues" -ContentType 'application/json' -Body '{"on": false}' | Out-Null
+  $n = Note 'Wishlist/Half.md'
+  $jH = @(Jobs | Where-Object ref -eq 'Wishlist/Half.md')[0]
+  Check "plan: Plane fails part-way -> job failed, note open with the clean-up line" ($jH.status -eq 'failed' -and (Proj 'HALF') -and
+    $n -match '(?m)^status: open$' -and $n -match 'needs you: creating HALF in Plane failed part-way; clean up project HALF by hand, then set ready\. Error: .*HTTP 500')
+  Check "plan: Plane fails part-way -> alert Plan failed" ((Alerts 'Plan failed: Half').Count -eq 1)
+  $planCalls = @(Calls | Where-Object step -eq 'plan').Count
+  Remove-Item (Join-Path $cfgDir 'state.json') -ErrorAction SilentlyContinue
+  Invoke-RestMethod -Method Post "$($n8n.Url)/_enqueue" -ContentType 'application/json' -Body '{"kind":"scan","ref":"ready"}' | Out-Null
+  $out = Run (Fixture 'half' $rHalf)
+  Check "plan: Plane fails part-way -> the next scan runs no second plan" (@(Calls | Where-Object step -eq 'plan').Count -eq $planCalls -and
+    (Note 'Wishlist/Half.md') -match '(?m)^status: open$')
 } finally {
   foreach ($f in $plane, $n8n) { Stop-Process -Id $f.Proc.Id -Force -ErrorAction SilentlyContinue }
   Remove-Item Env:\FAKE_DOCKER_ROOT, Env:\FAKE_PLAN -ErrorAction SilentlyContinue

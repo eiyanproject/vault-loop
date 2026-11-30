@@ -194,16 +194,18 @@ exit 0
     if ($why) { return & $needsYou "the roadmap is not usable: $why (session $sid)" }
 
     # --- create it in Plane: everything was checked above; a failure from here on is
-    # reported, not rolled back (a retry then stops at "identifier taken").
+    # reported, not rolled back: the note goes to open for you to clean up.
     $ident = "$($rm.identifier)"
     try {
       $projName = (("$($rm.name)" -replace '[&+,:;$^}{*=?@#|''<>.()%!\-]', ' ') -replace '\s+', ' ').Trim()
       $proj = Invoke-Plane POST '/projects/' @{ name = $projName; identifier = $ident } -Allow 403, 409
       if ($proj.PSObject.Properties.Name -contains 'HttpAllowed') {
         if ($proj.HttpAllowed -eq 409) { return & $needsYou "identifier $ident was taken in Plane meanwhile" }
-        return & $needsYou ("Plane refused to create project $ident (HTTP 403): run pwsh -File pc\setup-plane.ps1 " +
-          "-Registry '$registryPath' -BaseUrl $($cfg.planeUrl) -Workspace $($cfg.workspace) -Apply with a token that may create " +
-          "projects (the bot account may not), then set this note back to ready")
+        # Not setup-plane.ps1: a registry row would make the retry a normal item, not a roadmap.
+        $bot = try { "$((Get-Me).display_name)" } catch { '' }
+        if (-not $bot) { $bot = 'the bot account' }
+        return & $needsYou ("Plane refused to create project $ident (HTTP 403): make $bot a workspace Admin in Plane " +
+          "(Workspace settings -> Members), then set this note back to ready")
       }
       $script:projects = $null
       $pid_ = $proj.id
@@ -290,7 +292,10 @@ exit 0
     } catch {
       $err = "$($_.Exception.Message)"
       if ($err.Length -gt 1500) { $err = $err.Substring(0, 1500) + '...' }
-      try { Update-Note $full $note @{} "creating the plan in Plane failed part-way ($ident): $err" } catch { Log "  (could not update ${ref}: $($_.Exception.Message))" }
+      # Open, not ready: a retry would run the planner again only to find $ident taken.
+      # The clean-up instruction comes before the error, which the Loop line may cut short.
+      try { Update-Note $full $note @{ status = 'open' } "needs you: creating $ident in Plane failed part-way; clean up project $ident by hand, then set ready. Error: $err" }
+      catch { Log "  (could not update ${ref}: $($_.Exception.Message))" }
       return @{ status = 'failed'; detail = "${ref}: creating the plan in Plane failed part-way ($ident): $err"
                 alert = @{ title = "Plan failed: $base"; msg = "Creating $ident in Plane failed part-way: $err"; priority = 'high'; tags = 'x' } }
     }

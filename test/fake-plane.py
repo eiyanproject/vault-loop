@@ -35,6 +35,9 @@ WRITES = {"n": 0}
 # POST /_deny_project_create {"on": true}: creating a project answers 403, like a
 # bot account that may not create projects.
 DENY = {"create": False}
+# POST /_fail_module_issues {"on": true}: adding items to a module answers 500, so a
+# plan fails part-way, after its project was made.
+FAIL = {"module_issues": False}
 # Plane 1.5.0 Project.FORBIDDEN_IDENTIFIER_CHARS_PATTERN, checked on name and identifier
 FORBIDDEN = r"^.*[&+,:;$^}{*=?@#|'<>.()%!-].*$"
 
@@ -89,6 +92,9 @@ class H(BaseHTTPRequestHandler):
         if path == "/_deny_project_create" and method == "POST":
             DENY["create"] = bool(self.body().get("on"))
             return self.send(200, DENY)
+        if path == "/_fail_module_issues" and method == "POST":
+            FAIL["module_issues"] = bool(self.body().get("on"))
+            return self.send(200, FAIL)
         if path == "/_count":
             return self.send(200, {"writes": WRITES["n"], "limited": RATE["limited"]})
         if self.headers.get("X-Api-Key") != TOKEN:
@@ -170,6 +176,8 @@ class H(BaseHTTPRequestHandler):
             if method == "GET":
                 return self.send(200, page([i for i in proj["issues"] if i["id"] in mod["issue_ids"]]))
             if method == "POST":
+                if FAIL["module_issues"]:
+                    return self.send(500, {"error": "Internal Server Error"})
                 ids = self.body().get("issues", [])
                 known = [x["id"] for x in proj["issues"]]
                 if any(i not in known for i in ids):
