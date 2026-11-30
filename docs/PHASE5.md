@@ -31,13 +31,15 @@ plan that has to wait leaves the note `ready` so the next scan retries it.
 | Step | Holds | Does |
 |---|---|---|
 | **plan** | Claude token only, no GitHub or Plane token | reads the idea note, the plan vault and the standards vault (read-only), writes `roadmap.json` |
-| the worker | the bot's Plane token | checks `roadmap.json`, then creates the project, its states and labels, one Module per phase, the items in **Proposed** in order, the **Build plan** item, one item per decision (in **Needs you**), the **Deploy + Release gate** item (in **Needs you**), and a registry row |
+| the worker | the bot's Plane token | checks `roadmap.json`, then creates the project, its states and labels, one Module per phase, the items in **Proposed** in order, the **Build plan** item, one item per decision (in **Needs you**), the **Deploy + Release gate** item (in **Needs you**, label `release-gate`), and a registry row |
 
 The note becomes `queued` with `plane: [<key>]` (the Build plan item), and the
 phone gets **Plan ready: `<name>`**. A roadmap is refused (note back to `open`,
 the reason in its `## Loop` line) if it has no modules, more than 60 items, a bad
-identifier or repo, or an identifier Plane already uses. An idea that names no
-system, or several unknown ones, is **Needs you**: no system id, no build.
+identifier or repo, an identifier Plane already uses, or a name with `|`, a line
+break or more than 80 characters (it goes into the registry table). An idea that
+names no system, or several unknown ones, is **Needs you**: no system id, no
+build. So is a new system id with anything but letters, digits, `.`, `_` and `-`.
 
 **If loop-bot cannot create projects (HTTP 403):** the note goes to `open` and
 says so. In Plane, make loop-bot a workspace **Admin** (*Workspace settings →
@@ -56,8 +58,12 @@ the roadmap does not cover). Answer the decision items (below). Then move the
 **Build plan to Approved**.
 
 - Comment `auto-merge` on the Build plan (as yourself, not the bot) to let every
-  PR of this build merge itself once its checks pass. The comment is read again
-  at every step, so deleting it turns auto-merge off.
+  PR of this build merge itself once its checks pass. Only a comment that is
+  exactly `auto-merge` (any case), or has a line that is only `auto-merge`,
+  counts: "no auto-merge" or a sentence that mentions it does not. The comment is
+  read again at every step, also just before an auto-merge, so deleting it turns
+  auto-merge off: a PR waiting in Merge then goes back to **In review** with the
+  comment "auto-merge is off for this build".
 - The worker creates the repo (GitHub token, no Claude), marks the registry row
   real, moves the Build plan to **In review**, comments the repo link and sends
   **Build started**. If the repo already exists and this build did not create it,
@@ -88,13 +94,23 @@ summary and every answered decision. Anything else it thinks is needed goes in
 
 **Auto-merge.** When an auto-merge build item's PR opens, the worker moves it to
 **Merge** itself. Checks still running keep it in Merge and the merge is retried
-on later runs for at most `autoMergeWaitSeconds` (7200); failed checks,
+on later runs for at most `autoMergeWaitSeconds` (7200). So do no checks at all
+while the repo has GitHub Actions workflows: CI may not have registered its
+checks yet (a repo with no workflows merges at once). Failed checks,
 conflicts, a closed PR or the wait running out go to **Needs you**, which stops
 the build. Your own moves to Merge are unchanged: running checks go to Needs you.
 
-**When it ends.** Every Module item is Done and the **Deploy + Release gate** item
-is Done. That item is created in **Needs you** with the gate's checklist and is
-never coded: you deploy, tick the gate, move it to Done. Then the Build plan goes
+An item you move to **Cancelled** (Plane's own state, or any state in the
+Cancelled group) is skipped by the chain and counts as done for the end of the
+build.
+
+**When it ends.** Every Module item is Done (or Cancelled) and the **Deploy +
+Release gate** item is Done. That item is created in **Needs you** with the
+gate's checklist and the label `release-gate`, which is how the worker knows it
+(renaming it is fine; removing the label makes the build lose its Gate). It is
+never coded: you deploy, tick the gate, move it to Done. If it is moved to
+Approved by mistake, the worker moves it back to Needs you with a comment and
+runs nothing. Then the Build plan goes
 to Done, the note to `done`, and the phone gets **Build finished**. Once the
 Build plan is Done, the project is an **ordinary system** to the planner: later
 requests take the normal change route, and its errors auto-start per
@@ -152,7 +168,14 @@ in use, **Planner failed** is sent once, and it is not retried the same day
 3. remembers items in **Needs you** (`stopped`)
 4. starts **at most one** item, only if the daily cap has room, no coding job is
    queued or running, and the item it started last has already been taken (so a
-   lost webhook cannot pile up starts)
+   lost webhook cannot pile up starts). That wait is logged every run, and after
+   30 minutes **Planner waiting: `<item>` is still Approved** is sent once for that
+   item: move it out of Approved and back to re-send Plane's webhook.
+
+Steps 3 and 4 read Plane only when the cheap checks pass (no coding job this run,
+cap and pause, the queue's `jobs/peek`; a peek answer without both counts blocks).
+Every read covers only the registry's projects (a build's project gets its row
+when its plan is made), and the builds are read once per run.
 
 It moves the item to **Approved** with the label `planner` and a comment "started
 by the planner: `<reason>`"; Plane's webhook queues the job. The candidates are
@@ -206,7 +229,8 @@ by the install):
 | `stopped` | ids of items in Needs you that the loop must not start |
 | `pendingMerges` | item id → when an auto-merge first found checks running |
 | `lastPlanDay` / `lastPlanFailDay` | the day the planner last succeeded / failed |
-| `lastDispatch` | the item the dispatcher started last |
+| `lastDispatch` / `lastDispatchAt` | the item the dispatcher started last, and when (unix seconds) |
+| `lastDispatchAlerted` | the last started item a "Planner waiting" alert was sent for |
 
 `plan.json` is today's order from the planner. Plan and planner runs keep their
 prompt, Claude output and result under `sessions\plan-...` and `sessions\plan-day-...`
@@ -222,7 +246,7 @@ The merge container's exit codes (also in `docs/PHASE4.md`):
 | 5 | conflicts with the base branch | Needs you |
 | 6 | a check failed | Needs you |
 | 7 | the PR was closed without merging | Needs you |
-| 8 | checks still running | Needs you; for an auto-merge, stays in Merge and is retried |
+| 8 | checks still running (for an auto-merge also: no check registered yet while the repo has workflows) | Needs you; for an auto-merge, stays in Merge and is retried |
 
 ## Alerts
 
@@ -234,7 +258,8 @@ New, on top of `docs/PHASE4.md`'s:
 | Creating a roadmap failed part-way | Plan failed: `<note>` | high |
 | The Build plan was approved and the repo made | Build started: `<name>` | default |
 | The daily plan is ready | Today's plan | default |
-| The planner failed (once a day) | Planner failed | default |
+| The planner failed (once a day), also when none of its ids is an open item | Planner failed | default |
+| The item the dispatcher started is still Approved after 30 minutes | Planner waiting: `<item>` is still Approved | default |
 | You stopped a running item | Stopped: `<item>` | default |
 | A build's last item and Gate are Done | Build finished: `<name>` | default |
 
@@ -244,8 +269,8 @@ The branch is not in use until it is merged to `main`. Then, in order:
 
 1. `git pull` on the PC (not needed before the branch is merged to main).
 2. **Labels:** `setup-plane.ps1 -Apply` with **your own** Plane token (as in
-   `docs/PHASE1.md`): adds `build-plan`, `decision` and `planner` to every
-   project. New build projects get them from the worker.
+   `docs/PHASE1.md`): adds `build-plan`, `decision`, `planner` and
+   `release-gate` to every project. New build projects get them from the worker.
 3. **Worker:** `worker.ps1 -Install ... -Standards '<requirements vault>' -Apply`
    (the other parameters as before; tokens are kept).
 4. **n8n:** re-run `setup-n8n.sh` on CT 110 with `SYNCTHING_FOLDER` set to the

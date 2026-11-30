@@ -45,8 +45,9 @@ real Plane, queue, container, Claude or scheduled task).
   never on a command line.
 - The loop merges only a PR linked on a Plane item that the owner moved to
   **Merge**, or an item of a build whose approved Build plan carries a non-bot
-  `auto-merge` comment (the worker moves it to Merge itself), and only in that
-  system's registry repo. The worker re-reads the item's state from Plane's API
+  comment that is exactly `auto-merge` (the worker moves it to Merge itself and
+  re-checks the comment before merging), and only in that system's registry repo.
+  The Release gate (label `release-gate`) is never coded. The worker re-reads the item's state from Plane's API
   before merging, so a forged webhook can't merge. Claude never merges.
 - Phase 5 (`docs/PHASE5.md`): the planner and the dispatcher start only what
   `autoStart` allows and never an item in `state.stopped` or in Needs you; a
