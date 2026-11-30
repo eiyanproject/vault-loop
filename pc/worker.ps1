@@ -784,7 +784,7 @@ esac
       # a build project's item takes the Needs-you path below; in a project with no Build
       # plan the item is ordinary.
       $build = $null
-      try { $build = Get-Build $proj }
+      try { $build = Get-Build $proj -NoAutoMerge }   # auto-merge is read after the PR opens
       catch {
         $buildErr = $_
         $isBuild = try { Test-BuildProject $proj } catch { $true }
