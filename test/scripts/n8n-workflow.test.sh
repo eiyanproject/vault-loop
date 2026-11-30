@@ -112,6 +112,31 @@ eq "kinds filter picks the oldest of that kind" "$(jq -r '.job.ref' /tmp/body)" 
 post jobs/next '{}' -H "X-Worker-Token: $TOKEN" >/dev/null
 eq "no kinds: the next oldest" "$(jq -r '.job.ref' /tmp/body)" "item-2"
 
+# Run now: Plan now queues the daily planner
+fpost() { curl -sS -m 30 -o /dev/null -w '%{http_code}' -X POST "$U/form/vault-loop/run-now" -F 'field-0=Plan now' -F 'field-1='; }
+fpost >/dev/null
+rq "Run now: Plan now queues plan-day" '[.[]|select(.kind=="plan-day" and .ref=="run-now" and .status=="queued" and .source=="run-now")]|length' "1"
+fpost >/dev/null
+rq "Plan now twice queues one plan-day" '[.[]|select(.kind=="plan-day")]|length' "1"
+
+# jobs/peek: counts only, claims nothing. First finish the jobs the checks above left running.
+for id in $(rows | jq -r '.[]|select(.status=="running")|.id'); do
+  post jobs/report "{\"id\":$id,\"status\":\"done\"}" -H "X-Worker-Token: $TOKEN" >/dev/null
+done
+rq "nothing left running" '[.[]|select(.status=="running")]|length' "0"
+post plane '{"event":"issue","action":"updated","data":{"id":"item-3","state":{"name":"Approved"}}}' >/dev/null
+post plane '{"event":"issue","action":"updated","data":{"id":"item-4","state":{"name":"Approved"}}}' >/dev/null
+rq "two more approved items queued" '[.[]|select(.kind=="plane-item" and .status=="queued")]|length' "2"
+post jobs/next '{"kinds":["plane-item"]}' -H "X-Worker-Token: $TOKEN" >/dev/null
+code=$(post jobs/peek '{"kinds":["plane-item"]}' -H "X-Worker-Token: $TOKEN"); eq "peek answers" "$code" "200"
+eq "jobs/peek counts queued and running plane-item jobs" "$(jq -c '[.queued,.running]' /tmp/body)" "[1,1]"
+post jobs/peek '{"kinds":["plan-day"]}' -H "X-Worker-Token: $TOKEN" >/dev/null
+eq "peek filters by kind" "$(jq -c '[.queued,.running]' /tmp/body)" "[1,0]"
+post jobs/peek '{}' -H "X-Worker-Token: $TOKEN" >/dev/null
+eq "peek without kinds counts every kind" "$(jq -c '[.queued,.running]' /tmp/body)" "[2,1]"
+rq "peek claimed nothing" '[.[]|select(.status=="running")]|length' "1"
+eq "jobs/peek needs the worker token" "$(post jobs/peek '{}')" "403"
+
 # Run now form
 fcode=$(curl -sS -m 30 -o /tmp/form -w '%{http_code}' "$U/form/vault-loop/run-now"); eq "Run now form page loads" "$fcode" "200"
 grep -q 'Vault loop: run now' /tmp/form && ok "form shows its title" || no "form title missing"

@@ -5,6 +5,7 @@ Usage: python -I test/fake-n8n.py <worker-token>
 Prints the port it listens on (127.0.0.1) as its first line.
 
   POST /webhook/vault-loop/jobs/next    -> {"job": {...}} oldest queued (of "kinds", if given), now running; or {"job": null}
+  POST /webhook/vault-loop/jobs/peek    {"kinds": [...]} (optional) -> {"queued": n, "running": n}; changes nothing
   POST /webhook/vault-loop/jobs/report  {"id", "status": done|failed, "detail"} -> {"ok": true}
 Both need the X-Worker-Token header, like the real workflow (403 otherwise).
 
@@ -72,6 +73,11 @@ class H(BaseHTTPRequestHandler):
                 job["status"] = "running"
                 job["attempts"] += 1
             return self.send(200, {"job": job})
+        if path == "/webhook/vault-loop/jobs/peek":
+            kinds = self.body().get("kinds") or None
+            mine = [j for j in JOBS if not kinds or j["kind"] in kinds]
+            return self.send(200, {"queued": sum(j["status"] == "queued" for j in mine),
+                                   "running": sum(j["status"] == "running" for j in mine)})
         if path == "/webhook/vault-loop/jobs/report":
             b = self.body()
             job = next((j for j in JOBS if j["id"] == b.get("id")), None)

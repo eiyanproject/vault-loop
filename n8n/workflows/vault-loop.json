@@ -226,6 +226,9 @@
                     "option": "Process one note"
                   },
                   {
+                    "option": "Plan now"
+                  },
+                  {
                     "option": "Retry a failed job"
                   }
                 ]
@@ -259,7 +262,7 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "const f = $input.first().json;\nconst action = f['Action'];\nconst arg = String(f['Note path or job id'] || '').trim();\nif (action === 'Retry a failed job') {\n  if (!/^\\d+$/.test(arg)) throw new Error('Retry needs a job id (a number), got: ' + arg);\n  return [{ json: { retry_id: Number(arg) } }];\n}\nif (action === 'Process one note') {\n  if (!arg.endsWith('.md')) throw new Error('Process one note needs a vault path ending in .md, got: ' + arg);\n  return [{ json: { kind: 'triage', source: 'run-now', ref: arg.replace(/^\\/+/, ''), detail: 'Run now' } }];\n}\nreturn [{ json: { kind: 'scan', source: 'run-now', ref: 'ready', detail: 'Run now' } }];\n"
+        "jsCode": "const f = $input.first().json;\nconst action = f['Action'];\nconst arg = String(f['Note path or job id'] || '').trim();\nif (action === 'Retry a failed job') {\n  if (!/^\\d+$/.test(arg)) throw new Error('Retry needs a job id (a number), got: ' + arg);\n  return [{ json: { retry_id: Number(arg) } }];\n}\nif (action === 'Plan now') {\n  return [{ json: { kind: 'plan-day', source: 'run-now', ref: 'run-now', detail: 'Run now: Plan now' } }];\n}\nif (action === 'Process one note') {\n  if (!arg.endsWith('.md')) throw new Error('Process one note needs a vault path ending in .md, got: ' + arg);\n  return [{ json: { kind: 'triage', source: 'run-now', ref: arg.replace(/^\\/+/, ''), detail: 'Run now' } }];\n}\nreturn [{ json: { kind: 'scan', source: 'run-now', ref: 'ready', detail: 'Run now' } }];\n"
       }
     },
     {
@@ -751,6 +754,95 @@
     },
     {
       "id": "vl-25",
+      "name": "Worker: peek",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        200,
+        1500
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "vault-loop/jobs/peek",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "6b0c3f9e-1d1a-4c55-9a51-0f3b7a2d1007",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "__WORKER_CRED_ID__",
+          "name": "vault-loop worker"
+        }
+      }
+    },
+    {
+      "id": "vl-26",
+      "name": "Open jobs",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1,
+      "position": [
+        420,
+        1500
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "loop_jobs"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "status",
+              "condition": "neq",
+              "keyValue": "done"
+            },
+            {
+              "keyName": "status",
+              "condition": "neq",
+              "keyValue": "failed"
+            }
+          ]
+        },
+        "returnAll": true
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "vl-27",
+      "name": "Count open jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        640,
+        1500
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// How many jobs are queued and running, for the {\"kinds\": [...]} in the body\n// (every kind when none is given). Reads only: nothing is claimed or changed.\nconst body = $('Worker: peek').first().json.body || {};\nconst kinds = Array.isArray(body.kinds) && body.kinds.length ? body.kinds.map(String) : null;\nconst rows = $input.all().map((i) => i.json).filter((j) => j.id && (!kinds || kinds.includes(j.kind)));\nreturn [{ json: {\n  queued: rows.filter((j) => j.status === 'queued').length,\n  running: rows.filter((j) => j.status === 'running').length,\n} }];\n"
+      }
+    },
+    {
+      "id": "vl-28",
+      "name": "Send counts",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        860,
+        1500
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ queued: $json.queued, running: $json.running }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "vl-29",
       "name": "Worker: report",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
@@ -774,7 +866,7 @@
       }
     },
     {
-      "id": "vl-26",
+      "id": "vl-30",
       "name": "Check report",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -788,7 +880,7 @@
       }
     },
     {
-      "id": "vl-27",
+      "id": "vl-31",
       "name": "Record result",
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1,
@@ -852,7 +944,7 @@
       "alwaysOutputData": true
     },
     {
-      "id": "vl-28",
+      "id": "vl-32",
       "name": "Acknowledge",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
@@ -1096,6 +1188,39 @@
         [
           {
             "node": "Send job",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Worker: peek": {
+      "main": [
+        [
+          {
+            "node": "Open jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Open jobs": {
+      "main": [
+        [
+          {
+            "node": "Count open jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Count open jobs": {
+      "main": [
+        [
+          {
+            "node": "Send counts",
             "type": "main",
             "index": 0
           }

@@ -6,8 +6,9 @@
 //
 // Queue: the n8n data table `loop_jobs` (created by n8n/setup-n8n.sh).
 //   job_key  kind:ref - at most one queued/running job per key
-//   kind     triage | scan | plane-item | plane-merge
-//            (scan: look for notes marked status: ready; plane-merge: merge an item's PR)
+//   kind     triage | scan | plane-item | plane-merge | plan-day
+//            (scan: look for notes marked status: ready; plane-merge: merge an item's PR;
+//             plan-day: rank the open items now - Run now's Plan now, ref run-now)
 //   source   syncthing | run-now | sweep | plane
 //   ref      vault-relative note path, or Plane work item id
 //   status   queued | running | done | failed
@@ -137,7 +138,7 @@ node('Run now', 'n8n-nodes-base.formTrigger', 2.2, {
   formDescription: 'Queue work for the PC worker now instead of waiting for the next sync or sweep.',
   formFields: { values: [
     { fieldLabel: 'Action', fieldType: 'dropdown', requiredField: true,
-      fieldOptions: { values: [{ option: 'Scan for ready notes' }, { option: 'Process one note' }, { option: 'Retry a failed job' }] } },
+      fieldOptions: { values: [{ option: 'Scan for ready notes' }, { option: 'Process one note' }, { option: 'Plan now' }, { option: 'Retry a failed job' }] } },
     { fieldLabel: 'Note path or job id', placeholder: 'Improvements/my-note.md  or  42' },
   ] },
   options: {
@@ -153,6 +154,9 @@ const arg = String(f['Note path or job id'] || '').trim();
 if (action === 'Retry a failed job') {
   if (!/^\\d+$/.test(arg)) throw new Error('Retry needs a job id (a number), got: ' + arg);
   return [{ json: { retry_id: Number(arg) } }];
+}
+if (action === 'Plan now') {
+  return [{ json: { kind: 'plan-day', source: 'run-now', ref: 'run-now', detail: 'Run now: Plan now' } }];
 }
 if (action === 'Process one note') {
   if (!arg.endsWith('.md')) throw new Error('Process one note needs a vault path ending in .md, got: ' + arg);
@@ -318,6 +322,38 @@ node('Send job', 'n8n-nodes-base.respondToWebhook', 1.1, {
   respondWith: 'json', responseBody: "={{ JSON.stringify({ job: $('Pick oldest').first().json.job }) }}", options: {},
 }, [1080, 1100]);
 link('Claim it', 'Send job');
+
+// --- Trigger 5b: the PC worker peeks at the queue ------------------------------
+
+node('Worker: peek', 'n8n-nodes-base.webhook', 2, {
+  httpMethod: 'POST', path: 'vault-loop/jobs/peek', authentication: 'headerAuth',
+  responseMode: 'responseNode', options: {},
+}, [200, 1500], { webhookId: '6b0c3f9e-1d1a-4c55-9a51-0f3b7a2d1007', credentials: HEADER_AUTH });
+
+node('Open jobs', 'n8n-nodes-base.dataTable', 1, {
+  resource: 'row', operation: 'get', dataTableId: TABLE,
+  ...where(['status', 'neq', 'done'], ['status', 'neq', 'failed']),
+  returnAll: true,
+}, [420, 1500], { alwaysOutputData: true });
+link('Worker: peek', 'Open jobs');
+
+code('Count open jobs', `
+// How many jobs are queued and running, for the {"kinds": [...]} in the body
+// (every kind when none is given). Reads only: nothing is claimed or changed.
+const body = $('Worker: peek').first().json.body || {};
+const kinds = Array.isArray(body.kinds) && body.kinds.length ? body.kinds.map(String) : null;
+const rows = $input.all().map((i) => i.json).filter((j) => j.id && (!kinds || kinds.includes(j.kind)));
+return [{ json: {
+  queued: rows.filter((j) => j.status === 'queued').length,
+  running: rows.filter((j) => j.status === 'running').length,
+} }];
+`, [640, 1500]);
+link('Open jobs', 'Count open jobs');
+
+node('Send counts', 'n8n-nodes-base.respondToWebhook', 1.1, {
+  respondWith: 'json', responseBody: '={{ JSON.stringify({ queued: $json.queued, running: $json.running }) }}', options: {},
+}, [860, 1500]);
+link('Count open jobs', 'Send counts');
 
 // --- Trigger 6: the PC worker reports a result -------------------------------
 
