@@ -502,3 +502,83 @@ function Add-ProposedItems($proj, [object[]]$list) {
   }
   return $keys
 }
+
+# --- The chain and build completion (design section 3) -------------------------------------
+
+# Every project's build (Get-Build), skipping projects without a Build plan. One broken
+# project is logged and skipped, not fatal.
+function Get-Builds() {
+  $out = @()
+  foreach ($p in @(Get-All '/projects/')) {
+    try { $b = Get-Build $p; if ($b) { $out += $b } }
+    catch { Log "  (could not read the build in $($p.identifier): $($_.Exception.Message))" }
+  }
+  return $out
+}
+
+# State id -> name for a build's project.
+function Get-StateNames($proj) {
+  $n = @{}; foreach ($s in @(Get-All "/projects/$($proj.id)/states/")) { $n["$($s.id)"] = "$($s.name)" }
+  return $n
+}
+
+# The build items in order across all Modules: no Gate, no decision.
+function Get-ChainItems($build) {
+  $skip = @($build.Gate.id) + @($build.Decisions | ForEach-Object { $_.id }) | Where-Object { $_ } | ForEach-Object { "$_" }
+  return @($build.Modules | ForEach-Object { $_.Items } | Where-Object { $skip -notcontains "$($_.id)" })
+}
+
+# The one item the build may work on next, or $null. Returned only when:
+#  - the Build plan is Approved or In review;
+#  - no build item is in Needs you (the Gate and decisions are exempt) and none is in
+#    Agent working / In review / Merge: one item at a time per build;
+#  - the first build item that is not Done (in Module order, items by sequence_id) is
+#    Proposed or Approved - an Approved one is returned too, so the dispatcher sees it has
+#    started (it only approves Proposed ones); everything before it is Done by definition;
+#  - every decision blocking its Module (blocks_module <= its number) is Done;
+#  - its id is not in $stopped (items the owner stopped).
+# The Gate and items with no Module are never considered.
+function Get-BuildNext($build, [string[]]$stopped = @()) {
+  $names = Get-StateNames $build.Proj
+  $st = { param($i) $names["$($i.state)"] }
+  if ((& $st $build.Plan) -notin 'Approved', 'In review') { return $null }
+  $chain = @(Get-ChainItems $build)
+  foreach ($i in $chain) { if ((& $st $i) -in 'Needs you', 'Agent working', 'In review', 'Merge') { return $null } }
+  $next = $chain | Where-Object { (& $st $_) -ne 'Done' } | Select-Object -First 1
+  if (-not $next -or (& $st $next) -notin 'Proposed', 'Approved') { return $null }
+  if (@($stopped) -contains "$($next.id)") { return $null }
+  $modNo = 0
+  for ($m = 0; $m -lt $build.Modules.Count; $m++) {
+    if (@($build.Modules[$m].Items | ForEach-Object { "$($_.id)" }) -contains "$($next.id)") { $modNo = $m + 1; break }
+  }
+  foreach ($d in $build.Decisions) {
+    $b = 0
+    if ((ConvertFrom-BuildHtml "$($d.description_html)") -match '(?m)^\s*Blocks module:\s*(\d+)' ) { $b = [int]$Matches[1] }
+    if ($b -ge 1 -and $b -le $modNo -and (& $st $d) -ne 'Done') { return $null }
+  }
+  return $next
+}
+
+# Builds whose Module items are all Done (Gate included): Build plan -> Done, a comment,
+# the inbox note status done with a Loop line. Returns the alerts for the dispatcher.
+function Complete-Builds() {
+  $alerts = @()
+  foreach ($b in @(Get-Builds)) {
+    try {
+      $names = Get-StateNames $b.Proj
+      if ($names["$($b.Plan.state)"] -notin 'Approved', 'In review') { continue }
+      $all = @($b.Modules | ForEach-Object { $_.Items })
+      if (-not $all.Count -or @($all | Where-Object { $names["$($_.state)"] -ne 'Done' }).Count) { continue }
+      $ident = "$($b.Proj.identifier)"; $key = "$ident-$($b.Plan.sequence_id)"
+      $name = ("$($b.Plan.name)" -replace '^Build plan:\s*', '')
+      Set-ItemState $b.Proj $b.Plan 'Done'
+      try { Add-ItemComment $b.Proj $b.Plan "vault-loop: build finished - every item and the Deploy + Release gate are Done." }
+      catch { Log "  (could not comment on ${key}: $($_.Exception.Message))" }
+      try { Update-TicketNote $b.Plan @{ status = 'done' } "build finished: $ident" $null }
+      catch { Log "  (could not update the note of ${key}: $($_.Exception.Message))" }
+      $alerts += @{ title = "Build finished: $name"; msg = "$ident is built and released; the Build plan is Done"; priority = 'default'; tags = 'tada'
+                    click = "$($cfg.planeWebUrl)/$($cfg.workspace)/browse/$key/" }
+    } catch { Log "  (could not complete the build in $($b.Proj.identifier): $($_.Exception.Message))" }
+  }
+  return $alerts
+}

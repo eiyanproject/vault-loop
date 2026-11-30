@@ -419,6 +419,91 @@ kept
   $out = RunWorker 'running'
   Check "owner's own Merge with running checks -> Needs you (unchanged)" ((NbState 4) -eq 'Needs you' -and (NbComments 4) -match 'still running: move it to Merge again' -and
     -not (Pending).Contains($id4) -and (Alerts 'Needs you: NB-4').Count -eq 3)
+
+  # --- Phase 5 task 8: the chain and build completion --------------------------------------
+  # The worker's own helpers (inside its try block) are pulled out of worker.ps1 by AST so
+  # Complete-Builds runs here against the real note and Plane code.
+  $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'pc\worker.ps1'), [ref]$null, [ref]$null)
+  $want = 'Log', 'Write-Utf8', 'Read-Note', 'Update-Note', 'Update-TicketNote', 'Set-ItemState', 'Add-ItemComment', 'ConvertTo-Html'
+  foreach ($fd in $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $a.Name }, $true)) {
+    . ([scriptblock]::Create($fd.Extent.Text))
+  }
+  $logDir = Join-Path $cfgDir 'logs'; New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+  $cfg = [pscustomobject]@{ vault = $vault; planeWebUrl = 'https://plane.example.test'; workspace = 'ws' }
+  # NB: module 1 = NB-2, NB-3; module 2 = NB-4 and the gate NB-6; NB-5 is the decision (blocks module 2).
+  function SetAll([string]$s2, [string]$s3, [string]$s4, [string]$dec, [string]$gate, [string]$plan = 'In review') {
+    SetNbState 2 $s2; SetNbState 3 $s3; SetNbState 4 $s4; SetNbState 5 $dec; SetNbState 6 $gate; SetNbState 1 $plan
+  }
+  function Next($stop = @()) { $x = Get-BuildNext (Get-Build (Proj 'NB')) ([string[]]@($stop)); if ($x) { "NB-$($x.sequence_id)" } else { $null } }
+
+  SetAll 'Proposed' 'Proposed' 'Proposed' 'Done' 'Needs you'
+  Check "chain: item 2 not eligible until item 1 Done" ((Next) -eq 'NB-2')
+  SetNbState 2 'Approved'
+  Check "chain: an Approved first item is returned (already started)" ((Next) -eq 'NB-2')
+  foreach ($busy in 'Agent working', 'In review', 'Merge') {
+    SetNbState 2 $busy
+    Check "chain: first item in $busy -> one at a time, nothing returned" ($null -eq (Next))
+  }
+  SetAll 'Done' 'Proposed' 'Proposed' 'Done' 'Needs you'
+  Check "chain: item 1 Done -> item 2 next, never item 3 ahead of it" ((Next) -eq 'NB-3')
+  SetAll 'Done' 'Done' 'Proposed' 'Done' 'Needs you'
+  Check "chain: module 2 follows module 1" ((Next) -eq 'NB-4')
+
+  SetAll 'Done' 'Proposed' 'Proposed' 'Needs you' 'Needs you'
+  Check "chain: blocking decision holds its module only (module 1 still runs)" ((Next) -eq 'NB-3')
+  SetAll 'Done' 'Done' 'Proposed' 'Needs you' 'Needs you'
+  Check "chain: blocking decision not Done -> its module waits" ($null -eq (Next))
+  SetNbState 5 'Approved'
+  Check "chain: decision Approved but not Done still blocks" ($null -eq (Next))
+  SetNbState 5 'Done'
+  Check "chain: decision Done -> module 2 starts" ((Next) -eq 'NB-4')
+
+  SetAll 'Done' 'Proposed' 'Needs you' 'Done' 'Needs you'
+  Check "chain: any build item in Needs you stops the chain (a later one)" ($null -eq (Next))
+  SetAll 'Done' 'Needs you' 'Proposed' 'Done' 'Needs you'
+  Check "chain: any build item in Needs you stops the chain (the next one)" ($null -eq (Next))
+
+  SetAll 'Done' 'Done' 'Done' 'Done' 'Proposed'
+  Check "chain: Gate is never started" ($null -eq (Next))
+  SetAll 'Done' 'Done' 'Done' 'Done' 'Approved'
+  Check "chain: Gate Approved is never returned either" ($null -eq (Next))
+
+  SetAll 'Done' 'Proposed' 'Proposed' 'Done' 'Needs you'
+  Check "chain: stopped id never returned" ($null -eq (Next @((NbItem 3).id)) -and (Next @('nope')) -eq 'NB-3')
+
+  SetAll 'Done' 'Done' 'Done' 'Done' 'Needs you'
+  $loose = @((Proj 'NB').issues | Where-Object { -not (InModule $_.id) -and $_.sequence_id -gt 6 })
+  SetNbState ([int]$loose[0].sequence_id) 'Needs you'
+  Check "chain: no-module items ignored (Proposed or Needs you, none returned, none stop)" ($loose.Count -gt 2 -and $null -eq (Next))
+  SetAll 'Done' 'Proposed' 'Proposed' 'Done' 'Needs you'
+  Check "chain: no-module Needs you item does not stop the chain" ((Next) -eq 'NB-3')
+
+  foreach ($ps in 'Proposed', 'Needs you', 'Done') {
+    SetAll 'Done' 'Proposed' 'Proposed' 'Done' 'Needs you' $ps
+    Check "chain: Build plan in $ps -> nothing returned" ($null -eq (Next))
+  }
+  SetAll 'Done' 'Proposed' 'Proposed' 'Done' 'Needs you' 'Approved'
+  Check "chain: Build plan Approved -> chain runs" ((Next) -eq 'NB-3')
+
+  Check "builds: Get-Builds finds NB, skips projects without a Build plan" (
+    @(Get-Builds | ForEach-Object { $_.Proj.identifier }) -contains 'NB' -and @(Get-Builds | ForEach-Object { $_.Proj.identifier }) -notcontains 'ALP')
+
+  # complete
+  SetAll 'Done' 'Done' 'Done' 'Done' 'Needs you'
+  $alertsBefore = (Alerts 'Build finished: News Bulletin').Count
+  $al = @(Complete-Builds)
+  Check "complete: Gate still Needs you -> not finished" ($al.Count -eq 0 -and (NbState 1) -eq 'In review' -and
+    (Note 'Wishlist/News.md') -notmatch 'build finished')
+  SetAll 'Done' 'Done' 'Done' 'Done' 'Done'
+  $al = @(Complete-Builds)
+  $nn = Note 'Wishlist/News.md'
+  Check "complete: all Done incl. Gate -> Build plan Done, alert, note done" (
+    $al.Count -eq 1 -and $al[0].title -eq 'Build finished: News Bulletin' -and $al[0].click -eq 'https://plane.example.test/ws/browse/NB-1/' -and
+    $al[0].msg -match 'NB' -and (NbState 1) -eq 'Done' -and (NbComments 1) -match 'build finished' -and
+    $nn -match '(?m)^status: done$' -and $nn -match 'build finished: NB')
+  Check "complete: runs once - a finished build gives no second alert" (@(Complete-Builds).Count -eq 0)
+  SetAll 'Done' 'Done' 'Done' 'Done' 'Done' 'Proposed'
+  Check "complete: a Build plan never approved is not completed" (@(Complete-Builds).Count -eq 0 -and (NbState 1) -eq 'Proposed')
 } finally {
   foreach ($f in $plane, $n8n) { Stop-Process -Id $f.Proc.Id -Force -ErrorAction SilentlyContinue }
   Remove-Item Env:\FAKE_DOCKER_ROOT, Env:\FAKE_PLAN, Env:\FAKE_MERGE, Env:\FAKE_PROPOSED, Env:\FAKE_PR_URL, Env:\FAKE_AGENT_SCENARIO, Env:\FAKE_REPO -ErrorAction SilentlyContinue
