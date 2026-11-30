@@ -59,7 +59,8 @@ function Read-Registry([string]$path) {
 # Plane says and retries.
 
 function Set-PlaneClient([string]$BaseUrl, [string]$Workspace, [string]$Token) {
-  $script:api = $BaseUrl.TrimEnd('/') + "/api/v1/workspaces/$Workspace"
+  $script:apiRoot = $BaseUrl.TrimEnd('/') + '/api/v1'
+  $script:api = "$script:apiRoot/workspaces/$Workspace"
   $script:headers = @{ 'X-Api-Key' = $Token; 'Accept' = 'application/json' }
 }
 
@@ -100,3 +101,64 @@ function Get-All([string]$path) {
   return $all
 }
 
+
+# --- The loop's states and labels ---------------------------------------------------
+# Names matter: n8n queues a coding job on exactly "Approved" and a merge job on
+# exactly "Merge". Plane wants every state in a group; "Proposed" becomes each
+# project's default.
+$LoopStates = @(
+  @{ name = 'Proposed';      group = 'backlog';   color = '#A3A3A3'; default = $true }
+  @{ name = 'Approved';      group = 'unstarted'; color = '#3F76FF' }
+  @{ name = 'Agent working'; group = 'started';   color = '#F59E0B' }
+  @{ name = 'In review';     group = 'started';   color = '#8B5CF6' }
+  @{ name = 'Merge';         group = 'started';   color = '#0EA5E9' }
+  @{ name = 'Needs you';     group = 'started';   color = '#EF4444' }
+  @{ name = 'Done';          group = 'completed'; color = '#16A34A' }
+)
+$LoopLabels = @(
+  @{ name = 'change';     color = '#3F76FF' }
+  @{ name = 'project';    color = '#16A34A' }
+  @{ name = 'incident';   color = '#EF4444' }
+  @{ name = 'small';      color = '#A3A3A3' }
+  @{ name = 'build-plan'; color = '#0EA5E9' }
+  @{ name = 'decision';   color = '#F59E0B' }
+  @{ name = 'planner';    color = '#8B5CF6' }
+)
+
+# The token's own user (the worker's bot id).
+function Get-Me() {
+  $r = Invoke-RestMethod -Method GET -Uri "$apiRoot/users/me/" -Headers $headers -SkipHttpErrorCheck -StatusCodeVariable code
+  if ($code -eq 401 -or $code -eq 403) { throw "Plane refused the token (HTTP $code) for GET /users/me/" }
+  if ($code -ge 400) { throw "Plane answered HTTP $code for GET /users/me/" }
+  return $r
+}
+
+# Makes sure one project has the loop's states and labels. Applies directly (no plan
+# mode; setup-plane.ps1 is the plan-first path). Reuses Plane's own "Done", makes
+# "Proposed" the default. Idempotent; returns what it created, e.g. 'state Approved'.
+function Initialize-LoopProject([string]$projectId) {
+  $made = @()
+  $states = @(Get-All "/projects/$projectId/states/")
+  foreach ($s in $LoopStates) {
+    $have = $states | Where-Object { $_.name -ieq $s.name } | Select-Object -First 1
+    if ($have) {
+      if ($s.default -and -not $have.default) {
+        Invoke-Plane PATCH "/projects/$projectId/states/$($have.id)/" @{ default = $true } | Out-Null
+        $made += "state $($s.name) (default)"
+      }
+    } else {
+      $body = @{ name = $s.name; group = $s.group; color = $s.color }
+      if ($s.default) { $body.default = $true }
+      Invoke-Plane POST "/projects/$projectId/states/" $body | Out-Null
+      $made += "state $($s.name)"
+    }
+  }
+  $labels = @(Get-All "/projects/$projectId/labels/")
+  foreach ($l in $LoopLabels) {
+    if (-not ($labels | Where-Object { $_.name -ieq $l.name })) {
+      Invoke-Plane POST "/projects/$projectId/labels/" @{ name = $l.name; color = $l.color } | Out-Null
+      $made += "label $($l.name)"
+    }
+  }
+  return $made
+}

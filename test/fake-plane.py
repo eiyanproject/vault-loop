@@ -47,7 +47,7 @@ def page(items):
 
 
 def public(obj):
-    return {k: v for k, v in obj.items() if k not in ("states", "labels", "members", "issues")}
+    return {k: v for k, v in obj.items() if k not in ("states", "labels", "members", "issues", "modules")}
 
 
 class H(BaseHTTPRequestHandler):
@@ -72,6 +72,17 @@ class H(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/_dump":
             return self.send(200, STORE)
+        if path == "/_comment" and method == "POST":
+            # test only: add a comment authored by another user
+            b = self.body()
+            proj = next((p for p in STORE["projects"] if p["id"] == b.get("project")), None)
+            item = next((i for i in proj["issues"] if i["id"] == b.get("issue")), None) if proj else None
+            if item is None:
+                return self.send(404, {"detail": "not found"})
+            entry = {"id": str(uuid.uuid4()), "comment_html": b.get("comment_html", ""),
+                     "created_by": b.get("created_by", ACTOR)}
+            item.setdefault("comments", []).append(entry)
+            return self.send(201, entry)
         if path == "/_count":
             return self.send(200, {"writes": WRITES["n"], "limited": RATE["limited"]})
         if self.headers.get("X-Api-Key") != TOKEN:
@@ -85,6 +96,14 @@ class H(BaseHTTPRequestHandler):
                                  {"Retry-After": str(WINDOW)})
             HITS.append(now)
         parts = [p for p in path.split("/") if p]
+        # Route shapes follow Plane's public API docs for 1.5.0. apps/api/plane/api/urls/module.py
+        # at v1.5.0 could not be fetched here, so they are NOT confirmed against the source:
+        #   GET  /api/v1/users/me/
+        #   GET/POST /api/v1/workspaces/{slug}/projects/{project_id}/modules/
+        #   GET/POST /api/v1/workspaces/{slug}/projects/{project_id}/modules/{module_id}/module-issues/
+        #            (POST body {"issues": [ids]})
+        if path == "/api/v1/users/me/" and method == "GET":
+            return self.send(200, next(m for m in MEMBERS if m["id"] == ACTOR))
         # api v1 workspaces <slug> members | projects [<id> (states|labels|project-members|issues) [<id>]]
         if parts[:3] == ["api", "v1", "workspaces"] and len(parts) == 5 and parts[4] == "members" and method == "GET":
             return self.send(200, MEMBERS)
@@ -106,13 +125,13 @@ class H(BaseHTTPRequestHandler):
                 if any(p["identifier"] == ident for p in STORE["projects"]):
                     return self.send(409, {"identifier": "The project identifier is already taken"})
                 p = {"id": str(uuid.uuid4()), "name": b["name"], "identifier": ident, "labels": [],
-                     "members": ["u-owner"], "issues": [],
+                     "members": ["u-owner"], "issues": [], "modules": [],
                      "states": [{"id": str(uuid.uuid4()), "name": n, "group": g, "default": d, "color": "#000000"}
                                 for n, g, d in DEFAULT_STATES]}
                 STORE["projects"].append(p)
                 return self.send(201, public(p))
         proj = next((p for p in STORE["projects"] if p["id"] == rest[0]), None)
-        if proj is None or len(rest) < 2 or rest[1] not in ("states", "labels", "project-members", "issues"):
+        if proj is None or len(rest) < 2 or rest[1] not in ("states", "labels", "project-members", "issues", "modules"):
             return self.send(404, {"detail": "not found"})
         kind = rest[1]
         if kind == "project-members" and len(rest) == 2:
@@ -125,6 +144,33 @@ class H(BaseHTTPRequestHandler):
                 if b["member"] not in proj["members"]:
                     proj["members"].append(b["member"])
                 return self.send(201, {"id": str(uuid.uuid4()), "member": b["member"], "role": b.get("role")})
+        if kind == "modules":
+            def pub(m):
+                return {k: v for k, v in m.items() if k != "issue_ids"}
+            if len(rest) == 2 and method == "GET":
+                return self.send(200, page([pub(m) for m in proj["modules"]]))
+            if len(rest) == 2 and method == "POST":
+                b = self.body()
+                if not b.get("name"):
+                    return self.send(400, {"name": ["This field is required."]})
+                mod = {"id": str(uuid.uuid4()), "project": proj["id"], "issue_ids": [], **b}
+                proj["modules"].append(mod)
+                return self.send(201, pub(mod))
+            mod = next((m for m in proj["modules"] if len(rest) > 2 and m["id"] == rest[2]), None)
+            if mod is None or len(rest) != 4 or rest[3] != "module-issues":
+                return self.send(404, {"detail": "not found"})
+            if method == "GET":
+                return self.send(200, page([i for i in proj["issues"] if i["id"] in mod["issue_ids"]]))
+            if method == "POST":
+                ids = self.body().get("issues", [])
+                known = [x["id"] for x in proj["issues"]]
+                if any(i not in known for i in ids):
+                    return self.send(400, {"issues": ["Work item not found"]})
+                for i in ids:
+                    if i not in mod["issue_ids"]:
+                        mod["issue_ids"].append(i)
+                return self.send(201, {"issues": ids})
+            return self.send(405, {"detail": "method not allowed"})
         if kind == "issues" and len(rest) >= 3:
             item = next((i for i in proj["issues"] if i["id"] == rest[2]), None)
             if item is None:
@@ -143,6 +189,8 @@ class H(BaseHTTPRequestHandler):
             if len(rest) == 4 and rest[3] in ("links", "comments") and method == "POST":
                 b = self.body()
                 entry = {"id": str(uuid.uuid4()), **b}
+                if rest[3] == "comments":
+                    entry["created_by"] = ACTOR
                 item.setdefault(rest[3], []).append(entry)
                 return self.send(201, entry)
             return self.send(405, {"detail": "method not allowed"})

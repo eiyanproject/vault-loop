@@ -5,7 +5,7 @@
 .DESCRIPTION
   Reads the "## For the loop" table in the inbox vault's registry note (one row
   per system: System | Repo | Plane project) and makes sure each row has a Plane
-  project with the loop's seven states and four labels (docs/PHASE1.md).
+  project with the loop's seven states and the loop labels (docs/PHASE1.md).
 
   Prints the plan and changes nothing unless -Apply is given. Safe to re-run: it
   only adds what is missing. It never deletes or renames a project, state or
@@ -32,24 +32,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'loop-common.ps1')
 
-# The loop's states. Names matter: n8n queues a coding job on exactly "Approved"
-# and a merge job on exactly "Merge".
-# Plane wants every state in a group; "Proposed" becomes each project's default.
-$States = @(
-  @{ name = 'Proposed';      group = 'backlog';   color = '#A3A3A3'; default = $true }
-  @{ name = 'Approved';      group = 'unstarted'; color = '#3F76FF' }
-  @{ name = 'Agent working'; group = 'started';   color = '#F59E0B' }
-  @{ name = 'In review';     group = 'started';   color = '#8B5CF6' }
-  @{ name = 'Merge';         group = 'started';   color = '#0EA5E9' }
-  @{ name = 'Needs you';     group = 'started';   color = '#EF4444' }
-  @{ name = 'Done';          group = 'completed'; color = '#16A34A' }
-)
-$Labels = @(
-  @{ name = 'change';   color = '#3F76FF' }
-  @{ name = 'project';  color = '#16A34A' }
-  @{ name = 'incident'; color = '#EF4444' }
-  @{ name = 'small';    color = '#A3A3A3' }
-)
+# The loop states and labels ($LoopStates, $LoopLabels) live in loop-common.ps1.
 
 $token = $env:PLANE_API_TOKEN
 if (-not $token) {
@@ -95,7 +78,7 @@ foreach ($row in $rows) {
   $existingStates = if ($proj) { @(Get-All "/projects/$($proj.id)/states/") } else {
     @([pscustomobject]@{ name = 'Done'; group = 'completed'; default = $false })
   }
-  foreach ($s in $States) {
+  foreach ($s in $LoopStates) {
     $have = $existingStates | Where-Object { $_.name -ieq $s.name } | Select-Object -First 1
     if ($have) {
       $note = if ($have.group -ne $s.group) { "  (group is '$($have.group)', expected '$($s.group)' - left as is)" } else { '' }
@@ -116,13 +99,13 @@ foreach ($row in $rows) {
       }
     }
   }
-  $ours = $States | ForEach-Object { $_.name }
+  $ours = $LoopStates | ForEach-Object { $_.name }
   foreach ($x in $existingStates | Where-Object { $ours -notcontains $_.name }) {
     if ($proj) { Write-Host ("         state {0,-14} extra (Plane default), left alone" -f $x.name) }
   }
 
   $existingLabels = if ($proj) { @(Get-All "/projects/$($proj.id)/labels/") } else { @() }
-  foreach ($lab in $Labels) {
+  foreach ($lab in $LoopLabels) {
     if ($existingLabels | Where-Object { $_.name -ieq $lab.name }) {
       Write-Host ("         label {0,-14} ok" -f $lab.name)
     } else {

@@ -76,8 +76,8 @@ Text after the table.
     $out = & $run
     Check "plan lists both projects to create" (([regex]::Matches($out, 'create project')).Count -eq 2)
     Check "plan reuses Plane's own Done state" ($out -notmatch 'state Done\s+create')
-    # per project: create it, 6 states (Done is Plane's own), 4 labels
-    Check "plan counts 22 changes" ($out -match '22 change\(s\) to make')
+    # per project: create it, 6 states (Done is Plane's own), 7 labels
+    Check "setup-plane: plan counts 3 more changes per project" ($out -match '28 change\(s\) to make')
     Check "plan skips a row without an identifier" ($out -match 'skip\s+row without a Plane identifier')
     Check "plan ignores tables outside its section" ($out -notmatch 'GAM')
     Check "plan makes no writes" ((& $writes) -eq 0)
@@ -95,7 +95,8 @@ Text after the table.
       Check "$($p.identifier) has one Done" (@($names | Where-Object { $_ -eq 'Done' }).Count -eq 1)
       $defaults = @($p.states | Where-Object default)
       Check "$($p.identifier) default state is Proposed, only" ($defaults.Count -eq 1 -and $defaults[0].name -eq 'Proposed')
-      Check "$($p.identifier) has the four labels" ((@($p.labels | ForEach-Object name | Sort-Object) -join ',') -eq 'change,incident,project,small')
+      Check "$($p.identifier) has the seven labels" ((@($p.labels | ForEach-Object name | Sort-Object) -join ',') -eq 'build-plan,change,decision,incident,planner,project,small')
+      Check "setup-plane: build-plan, decision, planner labels exist after -Apply ($($p.identifier))" ((@('build-plan','decision','planner') | Where-Object { @($p.labels | ForEach-Object name) -notcontains $_ }).Count -eq 0)
       Check "$($p.identifier) keeps Plane's extra states" ($names -contains 'Backlog')
     }
 
@@ -104,6 +105,33 @@ Text after the table.
     Check "second plan has nothing to do" ($out -match 'Nothing to do')
     $out = & $run -Apply
     Check "second apply writes nothing" ((& $writes) -eq $before)
+
+    # Initialize-LoopProject / Get-Me (the worker's own new projects)
+    . (Join-Path $root 'pc\loop-common.ps1')
+    Set-PlaneClient $base 'ws' $token
+    Check "Get-Me returns the token's user" ((Get-Me).id -eq 'u-bot')
+    $np = Invoke-Plane POST '/projects/' @{ name = 'Fresh One'; identifier = 'FRS' }
+    $made = @(Initialize-LoopProject $np.id)
+    Check "Initialize-LoopProject: first call creates states and labels" ($made.Count -eq 13)
+    $fs = Invoke-RestMethod "$base/_dump"
+    $fp = @($fs.projects | Where-Object identifier -eq 'FRS')[0]
+    Check "Initialize-LoopProject: Proposed is the only default, one Done" (@($fp.states | Where-Object default).Count -eq 1 -and @($fp.states | Where-Object default)[0].name -eq 'Proposed' -and @($fp.states | Where-Object name -eq 'Done').Count -eq 1)
+    $before = & $writes
+    $again = @(Initialize-LoopProject $np.id)
+    Check "Initialize-LoopProject: second call creates nothing" ($again.Count -eq 0 -and (& $writes) -eq $before)
+
+    # fake Plane: modules, module issues, comment authors, dates and labels on PATCH
+    Invoke-Plane POST "/projects/$($np.id)/project-members/" @{ member = 'u-bot'; role = 15 } | Out-Null
+    $iss = Invoke-Plane POST "/projects/$($np.id)/issues/" @{ name = 'x' }
+    $mod = Invoke-Plane POST "/projects/$($np.id)/modules/" @{ name = 'Build 1' }
+    Invoke-Plane POST "/projects/$($np.id)/modules/$($mod.id)/module-issues/" @{ issues = @($iss.id) } | Out-Null
+    Check "fake Plane: module lists its issues" (@(Get-All "/projects/$($np.id)/modules/$($mod.id)/module-issues/").Count -eq 1 -and @(Get-All "/projects/$($np.id)/modules/").Count -eq 1)
+    Invoke-Plane POST "/projects/$($np.id)/issues/$($iss.id)/comments/" @{ comment_html = '<p>hi</p>' } | Out-Null
+    Invoke-RestMethod -Method Post -Uri "$base/_comment" -ContentType 'application/json' -Body (@{ project = $np.id; issue = $iss.id; comment_html = '<p>yo</p>'; created_by = 'u-owner' } | ConvertTo-Json) | Out-Null
+    $cm = @(Get-All "/projects/$($np.id)/issues/$($iss.id)/comments/")
+    Check "fake Plane: comments carry their author" ($cm.Count -eq 2 -and $cm[0].created_by -eq 'u-bot' -and $cm[1].created_by -eq 'u-owner')
+    $pt = Invoke-Plane PATCH "/projects/$($np.id)/issues/$($iss.id)/" @{ start_date = '2026-12-01'; target_date = '2026-12-05'; labels = @('l1') }
+    Check "fake Plane: PATCH takes dates and labels" ($pt.start_date -eq '2026-12-01' -and $pt.target_date -eq '2026-12-05' -and $pt.labels -contains 'l1')
 
     # A project that already exists under another name is reported, never renamed.
     $h = @{ 'X-Api-Key' = $token }
@@ -133,7 +161,7 @@ Text after the table.
       Check "rate limit: Plane said 429 at least once" ($c.limited -ge 1)
       Check "rate limit: the script waited and said so" ($out -match "rate limit: waiting 1 s")
       Check "rate limit: setup still finished" ($out -match 'Done: \d+ change\(s\) made' -and @($store.projects).Count -eq 3)
-      Check "rate limit: every project got its labels" (@($store.projects | Where-Object { @($_.labels).Count -ne 4 }).Count -eq 0)
+      Check "rate limit: every project got its labels" (@($store.projects | Where-Object { @($_.labels).Count -ne 7 }).Count -eq 0)
     } finally {
       Stop-Process -Id $srv2.Id -Force -ErrorAction SilentlyContinue
     }
