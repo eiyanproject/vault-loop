@@ -324,6 +324,18 @@ try {
   $null = RunDispatch
   Check "dispatch: Build plan raised to High -> before core" ((Info $b3).State -eq 'Approved' -and (Info $k2).State -eq 'Proposed')
 
+  # A finished build's project is an ordinary system; a running build's no-Module item still waits.
+  SetSt $b3 'Done'
+  $gp = @((Proj 'GAM').issues | Where-Object name -eq 'Build plan: Gamma')[0]
+  SetSt $gp 'Done'
+  $gInc = NewItem 'GAM' 'Gamma outage' 'Proposed' 'medium' @('incident')
+  PutPlan @($loose, $gInc)
+  $null = RunDispatch
+  $i = Info $gInc
+  Check "dispatch: incident in a project whose Build plan is Done starts" ($i.State -eq 'Approved' -and $i.Comments -match 'started by the planner: why Gamma outage')
+  $i = Info $loose
+  Check "dispatch: no-Module item in a project whose Build plan is In review never starts" ((Info $bp).State -eq 'In review' -and $i.State -eq 'Proposed' -and $i.Comments -notmatch 'started by')
+
   # Review Focus 1: Plane says Needs you when the dispatcher re-reads the item -> nothing changes.
   $script:touched = 0
   function Find-PlaneItem([string]$id) { @{ proj = @{ id = 'p' }; item = @{ id = $id; labels = @() }; key = 'X-1'; state = 'Needs you' } }
@@ -333,6 +345,21 @@ try {
   function Log([string]$m) { }
   $r = Start-DispatchItem @{ id = 'i-1'; key = 'X-1'; comment = 'vault-loop: started by the planner: x' }
   Check "dispatch: item moved to Needs you just before -> skipped" ($r -eq $false -and $script:touched -eq 0)
+
+  # Get-Build failed for NB (so Get-Builds dropped it): the index still marks NB a build
+  # project, and nothing in it starts; the ordinary ALP item still does.
+  $pNB = [pscustomobject]@{ id = 'p-nb'; identifier = 'NB' }; $pA = [pscustomobject]@{ id = 'p-alp'; identifier = 'ALP' }
+  $ixF = @{
+    'nb-bp' = @{ proj = $pNB; item = [pscustomobject]@{ id = 'nb-bp'; name = 'Build plan: News Bulletin'; priority = 'medium'; sequence_id = 1 }; state = 'In review'; labels = @('build-plan') }
+    'nb-loose' = @{ proj = $pNB; item = [pscustomobject]@{ id = 'nb-loose'; name = 'Loose idea'; priority = 'urgent'; sequence_id = 9 }; state = 'Proposed'; labels = @() }
+    'nb-step' = @{ proj = $pNB; item = [pscustomobject]@{ id = 'nb-step'; name = 'Build step'; priority = 'high'; sequence_id = 2 }; state = 'Proposed'; labels = @('incident') }
+    'alp-x' = @{ proj = $pA; item = [pscustomobject]@{ id = 'alp-x'; name = 'Alpha fix'; priority = 'urgent'; sequence_id = 3 }; state = 'Proposed'; labels = @() }
+  }
+  $planF = [pscustomobject]@{ order = @(
+    [pscustomobject]@{ id = 'nb-loose'; start = $true; reason = 'r' }, [pscustomobject]@{ id = 'nb-step'; start = $true; reason = 'r' },
+    [pscustomobject]@{ id = 'alp-x'; start = $true; reason = 'r' }) }
+  $cf = @(Get-DispatchCandidates $planF @() @{ stopped = @() } $ixF)
+  Check "dispatch: Get-Build failed for a build project -> nothing in it starts (fail closed)" ($cf.Count -eq 1 -and $cf[0].id -eq 'alp-x')
 } finally {
   foreach ($f in $plane, $n8n) { Stop-Process -Id $f.Proc.Id -Force -ErrorAction SilentlyContinue }
   Remove-Item Env:\FAKE_DOCKER_ROOT, Env:\FAKE_PLANDAY -ErrorAction SilentlyContinue

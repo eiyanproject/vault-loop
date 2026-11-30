@@ -256,13 +256,20 @@ function Update-Stopped($ix) {
 # The candidates in the order they would start: plan.json's startable items in the planner's
 # order, with each build's next item (Get-BuildNext) placed by its Build plan's priority after
 # every candidate of higher priority (so before core work when the Build plan is High).
-# Items of build projects come only from the chain: an item with no Module waits for the owner.
+# Items of build projects (a Build plan not Done, read from $ix) come only from the chain: an
+# item with no Module waits for the owner.
 # Each: @{ id; key; kind = planner|build; rank; comment }. The item is re-read before starting.
 function Get-DispatchCandidates($plan, $builds, $state, $ix = $null) {
   if ($null -eq $ix) { $ix = Get-ItemIndex }
   $allow = @(Get-AutoStart)
   $stopped = @($state.stopped | Where-Object { $_ } | ForEach-Object { "$_" })
-  $buildProj = @{}; foreach ($b in @($builds)) { $buildProj["$($b.Proj.id)"] = $true }
+  # Build projects from the index, not from $builds: a project whose Get-Build failed is
+  # still a build project (fail closed: nothing in it starts this run). A project counts
+  # while its Build plan is not Done; after that it is an ordinary system.
+  $buildProj = @{}
+  foreach ($e in $ix.Values) {
+    if (@($e.labels) -contains 'build-plan' -and $e.state -ne 'Done') { $buildProj["$($e.proj.id)"] = $true }
+  }
   $out = [System.Collections.Generic.List[object]]::new()
   $seen = @{}
   foreach ($o in @($plan.order | Where-Object { $null -ne $_ })) {
