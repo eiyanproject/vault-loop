@@ -38,10 +38,9 @@ function Get-PlannerSnapshot() {
   $used = @($s.codingStarts | Where-Object { [long]$_ -ge $midnight }).Count
   $capLeft = [Math]::Max(0, $maxPerDay - $used)
 
-  $builds = @(Get-Builds)
-  $idents = @(Read-Registry $registryPath | ForEach-Object { $_.Identifier } | Where-Object { $_ })
+  $builds = @(Get-Builds -NoAutoMerge)
   $buildOf = @{}; foreach ($b in $builds) { $buildOf["$($b.Proj.id)"] = $b }
-  $projects = @(Get-All '/projects/' | Where-Object { $idents -contains $_.identifier -or $buildOf.ContainsKey("$($_.id)") })
+  $projects = @(Get-RegistryProjects)
 
   $items = @()
   foreach ($p in $projects) {
@@ -219,10 +218,11 @@ function Get-StartKinds([string]$priority, [string[]]$labels) {
 
 function Get-PriorityRank([string]$p) { if ($PriorityRank.ContainsKey($p)) { $PriorityRank[$p] } else { 4 } }
 
-# Every item in every project, read now: id -> @{ proj; item; state; labels }.
+# Every item in the registry's projects (build projects included), read now:
+# id -> @{ proj; item; state; labels }.
 function Get-ItemIndex() {
   $ix = @{}
-  foreach ($p in @(Get-All '/projects/')) {
+  foreach ($p in @(Get-RegistryProjects)) {
     $sn = Get-StateNames $p
     $ln = @{}; foreach ($l in @(Get-All "/projects/$($p.id)/labels/")) { $ln["$($l.id)"] = "$($l.name)" }
     foreach ($i in @(Get-All "/projects/$($p.id)/issues/")) {
@@ -319,29 +319,59 @@ function Start-DispatchItem($c) {
     $body.labels = @(@(@($f.item.labels) | Where-Object { $_ } | ForEach-Object { if ($_ -is [string]) { $_ } else { "$($_.id)" } }) + "$($pl.id)" | Select-Object -Unique)
   } else { Log "  (dispatch: $($f.proj.identifier) has no planner label)" }
   Invoke-Plane PATCH "/projects/$($f.proj.id)/issues/$($f.item.id)/" $body | Out-Null
-  $s = Get-State; $s.lastDispatch = "$($f.item.id)"; Save-State $s
+  $s = Get-State; $s.lastDispatch = "$($f.item.id)"; $s.lastDispatchAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); Save-State $s
   try { Add-ItemComment $f.proj $f.item $c.comment } catch { Log "  (could not comment on $($f.key): $($_.Exception.Message))" }
   Log "  dispatch: started $($f.key) ($($c.kind)): $($c.comment -replace '^vault-loop:\s*', '')"
   return $true
 }
 
-# Why nothing may start this run, or $null.
-function Get-DispatchBlock($ix) {
+# Why nothing may start this run, or $null. Only the cheap checks, no Plane read: a coding
+# job ran this run, the cap or a pause, or a coding job queued or running. A peek answer
+# without both counts as numbers blocks (fail closed).
+function Get-DispatchBlock() {
   if ($script:codedThisRun) { return 'a coding job ran this run' }
   $block = Get-CodingBlock
   if ($block) { return $block }
   $q = Invoke-Queue 'peek' @{ kinds = @('plane-item') }
-  if ([int]$q.queued + [int]$q.running -gt 0) { return "a coding job is queued or running ($([int]$q.queued) queued, $([int]$q.running) running)" }
-  # The item started last must have left Approved (its job was taken) before another starts,
-  # so a lost webhook can't let starts pile up past the cap.
-  $last = "$((Get-State).lastDispatch)"
-  if ($last -and $ix.ContainsKey($last) -and $ix[$last].state -eq 'Approved') {
-    return "waiting for $($ix[$last].proj.identifier)-$($ix[$last].item.sequence_id), started earlier, to be taken"
+  $nq = 0; $nr = 0
+  $has = $q -and $q.PSObject.Properties.Name -contains 'queued' -and $q.PSObject.Properties.Name -contains 'running'
+  if (-not $has -or -not [int]::TryParse("$($q.queued)", [ref]$nq) -or -not [int]::TryParse("$($q.running)", [ref]$nr)) {
+    $why = "the queue's peek answer is malformed: $($q | ConvertTo-Json -Compress -Depth 3)"
+    Log "  (dispatch: $why)"
+    return $why
   }
+  if ($nq + $nr -gt 0) { return "a coding job is queued or running ($nq queued, $nr running)" }
   return $null
 }
 
+# The item started last must have left Approved (its job was taken) before another starts,
+# so a lost webhook can't let starts pile up past the cap. Returns $null, or @{ Why; Alert }:
+# the wait is logged, and once it is older than 30 minutes one alert is sent for that item.
+$DispatchWaitAlertSeconds = 1800
+function Get-DispatchWait($ix) {
+  $s = Get-State
+  $last = "$($s.lastDispatch)"
+  if (-not $last -or -not $ix.ContainsKey($last) -or $ix[$last].state -ne 'Approved') { return $null }
+  $key = "$($ix[$last].proj.identifier)-$($ix[$last].item.sequence_id)"
+  $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  # A start from before lastDispatchAt existed: the wait counts from now.
+  if (-not $s.lastDispatchAt) { $s.lastDispatchAt = $now; Save-State $s }
+  $since = [long]$s.lastDispatchAt
+  $why = "waiting for $key, started earlier, to be taken"
+  Log "  dispatch: nothing started: $why ($([math]::Floor(($now - $since) / 60)) min)"
+  $alert = $null
+  if ($now - $since -ge $DispatchWaitAlertSeconds -and "$($s.lastDispatchAlerted)" -ne $last) {
+    $s.lastDispatchAlerted = $last; Save-State $s
+    $alert = @{ title = "Planner waiting: $key is still Approved"
+                msg = "No coding job has taken $key since it was started $([math]::Floor(($now - $since) / 60)) minutes ago, so nothing else starts. If Plane's webhook was lost, move it out of Approved and back."
+                priority = 'default'; tags = 'hourglass'; click = "$($cfg.planeWebUrl)/$($cfg.workspace)/browse/$key/" }
+  }
+  return @{ Why = $why; Alert = $alert }
+}
+
 # The four steps; each is wrapped, so one failure doesn't stop the others. Returns the alerts.
+# Plane is read once for the builds (completing them and the chain) and, only when the cheap
+# checks allow a start, once for the item index.
 function Invoke-Dispatch() {
   $alerts = @()
   # 1. auto-merges whose checks were still running (Invoke-Merge times them out and clears them)
@@ -356,26 +386,31 @@ function Invoke-Dispatch() {
       } catch { Log "  (pending merge $id failed: $($_.Exception.Message))" }
     }
   } catch { Log "  (dispatch: pending merges failed: $($_.Exception.Message))" }
-  # 2. builds whose items and Gate are all Done
-  try { foreach ($a in @(Complete-Builds)) { $alerts += , $a } } catch { Log "  (dispatch: completing builds failed: $($_.Exception.Message))" }
-  # 3. the owner's stops
-  $ix = $null
-  try { $ix = Get-ItemIndex; $null = Update-Stopped $ix } catch { Log "  (dispatch: reading the items failed, so nothing starts: $($_.Exception.Message))"; $ix = $null }
-  # 4. at most one start
-  if ($null -ne $ix) {
-    try {
-      $why = Get-DispatchBlock $ix
-      if ($why) { Write-Host "Nothing started: $why." }   # not logged: it would repeat every 2 minutes
-      else {
-        $pp = Join-Path $ConfigDir 'plan.json'
-        $plan = $null
-        if (Test-Path $pp) { try { $plan = Get-Content -Raw $pp | ConvertFrom-Json } catch { Log "  (dispatch: plan.json unreadable: $($_.Exception.Message))" } }
-        if (-not $plan) { $plan = [pscustomobject]@{ order = @() } }
-        $started = $false
-        foreach ($c in @(Get-DispatchCandidates $plan @(Get-Builds) (Get-State) $ix)) { if (Start-DispatchItem $c) { $started = $true; break } }
-        if (-not $started) { Write-Host 'Nothing to start.' }
+  # 2. builds whose items and Gate are all Done (the builds are read once and reused in 4)
+  $builds = @()
+  try { $builds = @(Get-Builds -NoAutoMerge); foreach ($a in @(Complete-Builds $builds)) { $alerts += , $a } }
+  catch { Log "  (dispatch: completing builds failed: $($_.Exception.Message))" }
+  # 3./4. the cheap checks first; only then the items: the owner's stops and at most one start
+  try {
+    $why = Get-DispatchBlock
+    if ($why) { Write-Host "Nothing started: $why." }   # not logged: it would repeat every 2 minutes
+    else {
+      $ix = $null
+      try { $ix = Get-ItemIndex; $null = Update-Stopped $ix } catch { Log "  (dispatch: reading the items failed, so nothing starts: $($_.Exception.Message))"; $ix = $null }
+      if ($null -ne $ix) {
+        $wait = Get-DispatchWait $ix
+        if ($wait) { if ($wait.Alert) { $alerts += , $wait.Alert } }
+        else {
+          $pp = Join-Path $ConfigDir 'plan.json'
+          $plan = $null
+          if (Test-Path $pp) { try { $plan = Get-Content -Raw $pp | ConvertFrom-Json } catch { Log "  (dispatch: plan.json unreadable: $($_.Exception.Message))" } }
+          if (-not $plan) { $plan = [pscustomobject]@{ order = @() } }
+          $started = $false
+          foreach ($c in @(Get-DispatchCandidates $plan $builds (Get-State) $ix)) { if (Start-DispatchItem $c) { $started = $true; break } }
+          if (-not $started) { Write-Host 'Nothing to start.' }
+        }
       }
-    } catch { Log "  (dispatch: starting an item failed: $($_.Exception.Message))" }
-  }
+    }
+  } catch { Log "  (dispatch: starting an item failed: $($_.Exception.Message))" }
   return $alerts
 }

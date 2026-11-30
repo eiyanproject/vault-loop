@@ -191,6 +191,7 @@ try {
   Check "planner: cap reached -> still planned, not counted in the cap" (@(PlanCalls).Count -eq 5 -and @((StateJson).codingStarts).Count -eq 3 -and
     @(Jobs | Where-Object { $_.kind -eq 'plan-day' -and $_.ref -eq 'now2' })[0].status -eq 'done')
 
+
   # === The dispatcher (Task 10) ================================================================
   # Two more registry projects: GAM gets a Build plan with an empty Module, DEL a Module but no
   # Build plan (Review Focus 4).
@@ -336,6 +337,38 @@ try {
   $i = Info $loose
   Check "dispatch: no-Module item in a project whose Build plan is In review never starts" ((Info $bp).State -eq 'In review' -and $i.State -eq 'Proposed' -and $i.Comments -notmatch 'started by')
 
+  # The item started last (Gamma outage) is still Approved: its webhook may be lost. The wait
+  # is logged, and after 30 minutes one "Planner waiting" alert is sent (once per item).
+  $logToday = Join-Path $cfgDir "logs\$((Get-Date).ToString('yyyy-MM-dd')).log"
+  $null = RunDispatch
+  Check "dispatch: the wait for the last start is logged" ((StateJson).lastDispatch -eq $gInc.id -and
+    (Get-Content -Raw $logToday) -match 'waiting for GAM-\d+, started earlier, to be taken')
+  $s = StateJson; $s.lastDispatchAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 1700; PutState $s
+  $null = RunDispatch
+  Check "dispatch: no waiting alert before 30 minutes" ((Alerts 'Planner waiting').Count -eq 0)
+  $s = StateJson; $s.lastDispatchAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 1900; PutState $s
+  $null = RunDispatch
+  $null = RunDispatch
+  $gKey = "GAM-$($gInc.sequence_id)"
+  Check "dispatch: waiting over 30 minutes -> one 'Planner waiting' alert" (@(Alerts "Planner waiting: $gKey is still Approved").Count -eq 1)
+
+  # An idle run (empty queue, no plan due, nothing to start) reads Plane a bounded number of
+  # times: per run Get-Builds = 1 project list + 2 per registry project (labels, issues) +
+  # per build 2 (states, modules) + 1 per module; the index = 1 project list + 3 per registry
+  # project (states, labels, issues). Here: 4 registry projects, 2 builds (NB, GAM), 3 modules.
+  $r0 = (Invoke-RestMethod "$($plane.Url)/_count").requests
+  $null = RunDispatch
+  $reqs = (Invoke-RestMethod "$($plane.Url)/_count").requests - $r0
+  $bound = (1 + 2 * 4 + 2 * 2 + 3) + (1 + 3 * 4)
+  Check "dispatch: an idle run reads Plane at most $bound times (it did $reqs)" ($reqs -gt 0 -and $reqs -le $bound)
+  # Blocked (capped): the dispatcher reads no items at all, only the builds to complete.
+  $s = StateJson; $n = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $s.codingStarts = @($n, $n, $n); PutState $s
+  $r0 = (Invoke-RestMethod "$($plane.Url)/_count").requests
+  $null = RunDispatch
+  $reqs = (Invoke-RestMethod "$($plane.Url)/_count").requests - $r0
+  Check "dispatch: a capped run skips the item index ($reqs reads)" ($reqs -le (1 + 2 * 4 + 2 * 2 + 3))
+  $s = StateJson; $s.codingStarts = @(); PutState $s
+
   # Review Focus 1: Plane says Needs you when the dispatcher re-reads the item -> nothing changes.
   $script:touched = 0
   function Find-PlaneItem([string]$id) { @{ proj = @{ id = 'p' }; item = @{ id = $id; labels = @() }; key = 'X-1'; state = 'Needs you' } }
@@ -345,6 +378,19 @@ try {
   function Log([string]$m) { }
   $r = Start-DispatchItem @{ id = 'i-1'; key = 'X-1'; comment = 'vault-loop: started by the planner: x' }
   Check "dispatch: item moved to Needs you just before -> skipped" ($r -eq $false -and $script:touched -eq 0)
+
+  # A peek answer without both counts blocks the start (fail closed).
+  $script:codedThisRun = $false
+  function Get-CodingBlock { $null }
+  function Invoke-Queue([string]$what, $body) { [pscustomobject]@{ queued = 0 } }
+  $pb = try { Get-DispatchBlock } catch { "error: $($_.Exception.Message)" }
+  Check "dispatch: a malformed peek answer blocks" ("$pb" -match 'peek')
+  function Invoke-Queue([string]$what, $body) { [pscustomobject]@{ queued = 'x'; running = 0 } }
+  $pb = try { Get-DispatchBlock } catch { "error: $($_.Exception.Message)" }
+  Check "dispatch: a peek answer with a non-number blocks" ("$pb" -match 'peek')
+  function Invoke-Queue([string]$what, $body) { [pscustomobject]@{ queued = 0; running = 0 } }
+  $pb = try { Get-DispatchBlock } catch { "error: $($_.Exception.Message)" }
+  Check "dispatch: a well-formed empty peek doesn't block" ($null -eq $pb)
 
   # Get-Build failed for NB (so Get-Builds dropped it): the index still marks NB a build
   # project, and nothing in it starts; the ordinary ALP item still does.

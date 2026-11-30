@@ -338,7 +338,9 @@ function Get-AutoMerge($proj, $plan) {
 # created_at when every module has one), items per module by sequence_id, the decision
 # items, the Release gate (the item labelled release-gate, also the last item of the last module), the
 # auto-merge flag and the repo from the plan's "Repo:" line. $null without a build-plan item.
-function Get-Build($proj) {
+# Names and Groups map the project's state ids to their names and groups, read once here.
+# -NoAutoMerge skips reading the Build plan's comments (AutoMerge is then $null).
+function Get-Build($proj, [switch]$NoAutoMerge) {
   $labelName = @{}; foreach ($l in @(Get-All "/projects/$($proj.id)/labels/")) { $labelName["$($l.id)"] = "$($l.name)" }
   $issues = @(Get-All "/projects/$($proj.id)/issues/")
   $has = { param($i, [string]$n) @($i.labels | ForEach-Object { $labelName["$_"] }) -contains $n }
@@ -353,11 +355,14 @@ function Get-Build($proj) {
   })
   $repo = ''
   if ((ConvertFrom-BuildHtml "$($plan.description_html)") -match '(?m)^\s*Repo:\s*([\w.-]+/[\w.-]+)\s*\((public|private)\)') { $repo = $Matches[1] }
+  $names = @{}; $groups = @{}
+  foreach ($s in @(Get-All "/projects/$($proj.id)/states/")) { $names["$($s.id)"] = "$($s.name)"; $groups["$($s.id)"] = "$($s.group)" }
   return [pscustomobject]@{
     Proj = $proj; Plan = $plan; Modules = $modules
     Decisions = @($issues | Where-Object { & $has $_ 'decision' } | Sort-Object { [int]$_.sequence_id })
     Gate = @($issues | Where-Object { & $has $_ 'release-gate' } | Sort-Object { [int]$_.sequence_id })[0]
-    AutoMerge = (Get-AutoMerge $proj $plan); Repo = $repo
+    AutoMerge = $(if ($NoAutoMerge) { $null } else { Get-AutoMerge $proj $plan }); Repo = $repo
+    Names = $names; Groups = $groups
   }
 }
 
@@ -515,18 +520,26 @@ function Add-ProposedItems($proj, [object[]]$list) {
 
 # --- The chain and build completion (design section 3) -------------------------------------
 
-# Every project's build (Get-Build), skipping projects without a Build plan. One broken
+# Every registry project's build (Get-Build), skipping projects without a Build plan. One broken
 # project is logged and skipped, not fatal.
-function Get-Builds() {
+# Only the registry's projects are read: a build's project gets its registry row when its
+# plan is made, so no build lives outside the registry.
+function Get-Builds([switch]$NoAutoMerge) {
   $out = @()
-  foreach ($p in @(Get-All '/projects/')) {
-    try { $b = Get-Build $p; if ($b) { $out += $b } }
+  foreach ($p in @(Get-RegistryProjects)) {
+    try { $b = Get-Build $p -NoAutoMerge:$NoAutoMerge; if ($b) { $out += $b } }
     catch { Log "  (could not read the build in $($p.identifier): $($_.Exception.Message))" }
   }
   return $out
 }
 
-# State id -> name for a build's project.
+# The Plane projects named in the registry (by identifier).
+function Get-RegistryProjects() {
+  $idents = @(Read-Registry $registryPath | ForEach-Object { $_.Identifier } | Where-Object { $_ })
+  return @(Get-All '/projects/' | Where-Object { $idents -contains $_.identifier })
+}
+
+# State id -> name for a project.
 function Get-StateNames($proj) {
   $n = @{}; foreach ($s in @(Get-All "/projects/$($proj.id)/states/")) { $n["$($s.id)"] = "$($s.name)" }
   return $n
@@ -549,7 +562,7 @@ function Get-ChainItems($build) {
 #  - its id is not in $stopped (items the owner stopped).
 # The Gate and items with no Module are never considered.
 function Get-BuildNext($build, [string[]]$stopped = @()) {
-  $names = Get-StateNames $build.Proj
+  $names = $build.Names
   $st = { param($i) $names["$($i.state)"] }
   if ((& $st $build.Plan) -notin 'Approved', 'In review') { return $null }
   $chain = @(Get-ChainItems $build)
@@ -571,11 +584,13 @@ function Get-BuildNext($build, [string[]]$stopped = @()) {
 
 # Builds whose Module items are all Done (Gate included): Build plan -> Done, a comment,
 # the inbox note status done with a Loop line. Returns the alerts for the dispatcher.
-function Complete-Builds() {
+# $builds: Get-Builds' result when the caller has it (one read per run), else read here.
+function Complete-Builds($builds = $null) {
   $alerts = @()
-  foreach ($b in @(Get-Builds)) {
+  if ($null -eq $builds) { $builds = @(Get-Builds -NoAutoMerge) }
+  foreach ($b in @($builds)) {
     try {
-      $names = Get-StateNames $b.Proj
+      $names = $b.Names
       if ($names["$($b.Plan.state)"] -notin 'Approved', 'In review') { continue }
       $all = @($b.Modules | ForEach-Object { $_.Items })
       if (-not $all.Count -or @($all | Where-Object { $names["$($_.state)"] -ne 'Done' }).Count) { continue }

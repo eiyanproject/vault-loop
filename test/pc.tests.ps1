@@ -110,6 +110,9 @@ Text after the table.
     . (Join-Path $root 'pc\loop-common.ps1')
     Set-PlaneClient $base 'ws' $token
     Check "Get-Me returns the token's user" ((Get-Me).id -eq 'u-bot')
+    $r0 = (Invoke-RestMethod "$base/_count").requests
+    $null = Get-Me; $null = Get-Me
+    Check "Get-Me: cached for the run (no second request)" (((Invoke-RestMethod "$base/_count").requests - $r0) -eq 0)
     $np = Invoke-Plane POST '/projects/' @{ name = 'Fresh One'; identifier = 'FRS' }
     $made = @(Initialize-LoopProject $np.id)
     Check "Initialize-LoopProject: first call creates states and labels" ($made.Count -eq 14)
@@ -162,6 +165,12 @@ Text after the table.
       Check "rate limit: the script waited and said so" ($out -match "rate limit: waiting 1 s")
       Check "rate limit: setup still finished" ($out -match 'Done: \d+ change\(s\) made' -and @($store.projects).Count -eq 3)
       Check "rate limit: every project got its labels" (@($store.projects | Where-Object { @($_.labels).Count -ne 8 }).Count -eq 0)
+      # Get-Me goes through the same 429 wait: use up this second's 10 requests, then ask.
+      Set-PlaneClient $base 'ws' $token
+      $lim0 = (Invoke-RestMethod "$base/_count").limited
+      1..12 | ForEach-Object { Invoke-RestMethod "$base/api/v1/workspaces/ws/projects/" -Headers @{ 'X-Api-Key' = $token } -SkipHttpErrorCheck | Out-Null }
+      $me = try { (Get-Me).id } catch { "error: $($_.Exception.Message)" }
+      Check "rate limit: Get-Me waits on 429 and retries" ($me -eq 'u-bot' -and (Invoke-RestMethod "$base/_count").limited -gt $lim0 + 2)
     } finally {
       Stop-Process -Id $srv2.Id -Force -ErrorAction SilentlyContinue
     }

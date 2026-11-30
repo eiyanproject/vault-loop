@@ -128,11 +128,14 @@ function Set-PlaneClient([string]$BaseUrl, [string]$Workspace, [string]$Token) {
   $script:apiRoot = $BaseUrl.TrimEnd('/') + '/api/v1'
   $script:api = "$script:apiRoot/workspaces/$Workspace"
   $script:headers = @{ 'X-Api-Key' = $Token; 'Accept' = 'application/json' }
+  $script:planeMe = $null
 }
 
-function Invoke-Plane([string]$method, [string]$path, $body = $null, [int[]]$Allow = @()) {
+function Invoke-Plane([string]$method, [string]$path, $body = $null, [int[]]$Allow = @(), [string]$Root = $null) {
   # -Allow: HTTP codes to hand back as @{ HttpAllowed = <code>; Body } instead of throwing (e.g. 409).
-  $p = @{ Method = $method; Uri = "$api$path"; Headers = $headers; SkipHttpErrorCheck = $true
+  # -Root: the URL $path is under (default: the workspace's API).
+  $base = if ($Root) { $Root } else { $api }
+  $p = @{ Method = $method; Uri = "$base$path"; Headers = $headers; SkipHttpErrorCheck = $true
           StatusCodeVariable = 'code'; ResponseHeadersVariable = 'rh' }
   if ($null -ne $body) { $p.Body = ($body | ConvertTo-Json -Depth 5); $p.ContentType = 'application/json' }
   # Plane limits each API token (API_KEY_RATE_LIMIT, 60/minute by default) and a
@@ -192,12 +195,11 @@ $LoopLabels = @(
   @{ name = 'release-gate'; color = '#64748B' }
 )
 
-# The token's own user (the worker's bot id).
+# The token's own user (the worker's bot id): through Invoke-Plane's 429 wait, read once
+# per Set-PlaneClient (a worker run) and cached.
 function Get-Me() {
-  $r = Invoke-RestMethod -Method GET -Uri "$apiRoot/users/me/" -Headers $headers -SkipHttpErrorCheck -StatusCodeVariable code
-  if ($code -eq 401 -or $code -eq 403) { throw "Plane refused the token (HTTP $code) for GET /users/me/" }
-  if ($code -ge 400) { throw "Plane answered HTTP $code for GET /users/me/" }
-  return $r
+  if (-not $script:planeMe) { $script:planeMe = Invoke-Plane GET '/users/me/' -Root $apiRoot }
+  return $script:planeMe
 }
 
 # Makes sure one project has the loop's states and labels. Applies directly (no plan

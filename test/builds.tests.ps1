@@ -191,6 +191,7 @@ kept
   Check "plan: missing plan folder -> needs you, no container" ($n -match '(?m)^status: open$' -and $n -match 'needs you: plan folder Nowhere not found' -and
     @(Calls | Where-Object step -eq 'plan').Count -eq $planCalls -and (Alerts 'Needs you: Lost').Count -eq 1)
 
+
   # --- the bot may not create projects (403) -------------------------------------------
   Invoke-RestMethod -Method Post "$($plane.Url)/_deny_project_create" -ContentType 'application/json' -Body '{"on": true}' | Out-Null
   $r403 = Roadmap; $r403.identifier = 'DEN'
@@ -511,6 +512,7 @@ kept
   }
   $logDir = Join-Path $cfgDir 'logs'; New-Item -ItemType Directory -Force -Path $logDir | Out-Null
   $cfg = [pscustomobject]@{ vault = $vault; planeWebUrl = 'https://plane.example.test'; workspace = 'ws' }
+  $registryPath = Join-Path $vault 'Systems.md'   # Get-Builds reads the registry's projects
   # NB: module 1 = NB-2, NB-3; module 2 = NB-4 and the gate NB-6; NB-5 is the decision (blocks module 2).
   function SetAll([string]$s2, [string]$s3, [string]$s4, [string]$dec, [string]$gate, [string]$plan = 'In review') {
     SetNbState 2 $s2; SetNbState 3 $s3; SetNbState 4 $s4; SetNbState 5 $dec; SetNbState 6 $gate; SetNbState 1 $plan
