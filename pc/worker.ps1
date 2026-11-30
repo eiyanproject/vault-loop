@@ -653,7 +653,12 @@ try {
       if (-not $ghToken) { throw "no GitHub token: put one in $ConfigDir\github-token or sign in with gh" }
 
       # Exit 5 conflicts, 6 checks failing, 7 closed unmerged, 8 checks still running.
-      $m = Invoke-Agent 'merge' @() @{ GH_TOKEN = $ghToken; PR = $prUrl; REPO = $prRepo } @'
+      # AUTO (an auto-merge): no check registered yet while the repo has workflows counts as
+      # still running, so a PR is not merged before CI has started. A repo without
+      # workflows (or the owner's own Merge) merges as before.
+      $menv = @{ GH_TOKEN = $ghToken; PR = $prUrl; REPO = $prRepo }
+      if ($Auto) { $menv.AUTO = '1' }
+      $m = Invoke-Agent 'merge' @() $menv @'
 set -e
 info=$(gh pr view "$PR" --json state,mergeable,headRefName,statusCheckRollup)
 state=$(jq -r .state <<<"$info")
@@ -665,6 +670,11 @@ if [ "$state" = OPEN ]; then
   if [ "$bad" -gt 0 ]; then echo "$bad check(s) failed on the PR"; exit 6; fi
   running=$(jq '[.statusCheckRollup[]? | select((.status // "COMPLETED") != "COMPLETED" or (.state // "") == "PENDING" or (.state // "") == "EXPECTED")] | length' <<<"$info")
   if [ "$running" -gt 0 ]; then echo "$running check(s) still running: move it to Merge again when they finish"; exit 8; fi
+  if [ -n "$AUTO" ] && [ "$(jq '.statusCheckRollup | length' <<<"$info")" -eq 0 ]; then
+    # a failed lookup counts as "has workflows": waiting is the safe side
+    workflows=$(gh api "repos/$REPO/actions/workflows" --jq .total_count 2>/dev/null || echo 1)
+    if [ "${workflows:-1}" -gt 0 ]; then echo "no checks have registered yet: waiting for CI"; exit 8; fi
+  fi
   gh pr merge "$PR" --squash
   echo "merged"
 else

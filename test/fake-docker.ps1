@@ -109,14 +109,19 @@ switch ($step) {
   }
   'merge' {
     # $env:FAKE_MERGE: ok (default) | already | conflict | checks | running | closed | crash
+    #   | nochecks (no check registered yet, the repo has workflows: exit 8 when $env:AUTO is set, else merged)
+    # The script is kept in last-merge.sh, so tests can check what it would run.
     $sc = if ($env:FAKE_MERGE) { $env:FAKE_MERGE } else { 'ok' }
-    Add-Content (Join-Path $root 'merges.log') (@{ pr = $env:PR; repo = $env:REPO; scenario = $sc } | ConvertTo-Json -Compress)
+    Add-Content (Join-Path $root 'merges.log') (@{ pr = $env:PR; repo = $env:REPO; scenario = $sc; auto = "$env:AUTO" } | ConvertTo-Json -Compress)
+    [System.IO.File]::WriteAllText((Join-Path $root 'last-merge.sh'), "$($args[-1])")
     switch ($sc) {
       'ok'       { Write-Output 'merged'; Write-Output 'deleted branch loop/alp-1-x'; exit 0 }
       'already'  { Write-Output 'already merged'; Write-Output 'branch loop/alp-1-x was already gone'; exit 0 }
       'conflict' { Write-Output 'the PR has conflicts with its base branch'; exit 5 }
       'checks'   { Write-Output '1 check(s) failed on the PR'; exit 6 }
       'running'  { Write-Output '1 check(s) still running: move it to Merge again when they finish'; exit 8 }
+      'nochecks' { if ($env:AUTO) { Write-Output 'no checks have registered yet: waiting for CI'; exit 8 }
+                   Write-Output 'merged'; Write-Output 'deleted branch loop/alp-1-x'; exit 0 }
       'closed'   { Write-Output 'the PR was closed without merging'; exit 7 }
       default    { Write-Output "HTTP 502: bad gateway`nsecond line of the error`n  third line"; exit 1 }
     }

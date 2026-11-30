@@ -398,6 +398,19 @@ kept
   $out = RunWorker 'ok'
   Check "auto-merge: checks finish -> merged, pendingMerges cleared" ((NbState 3) -eq 'Done' -and -not (Pending).Contains($id3))
 
+  # B2: CI has not registered any check yet (empty rollup) but the repo has workflows: an
+  # auto-merge waits instead of merging at once.
+  $out = Code7 3 'nochecks' $null
+  $lm = [System.IO.File]::ReadAllText((Join-Path $dockerRoot 'last-merge.sh'))
+  Check "auto-merge: empty rollup with workflows -> waits in Merge, pending set" ((NbState 3) -eq 'Merge' -and (Pending).Contains($id3) -and
+    (Merges7)[-1].auto -eq '1' -and (Alerts 'Needs you: NB-3').Count -eq 0)
+  Check "merge script: an empty rollup waits (exit 8) only in auto mode and only when the repo has workflows" (
+    $lm -match 'statusCheckRollup \| length' -and $lm -match [regex]::Escape('gh api "repos/$REPO/actions/workflows" --jq .total_count') -and
+    $lm -match '-n "\$AUTO"' -and $lm -match 'exit 8')
+  Enq 'plane-merge' $id3
+  $out = RunWorker 'ok'
+  Check "auto-merge: checks registered and passed -> merged" ((NbState 3) -eq 'Done' -and -not (Pending).Contains($id3))
+
   # C: pending since more than 2 hours -> Needs you.
   $id4 = (NbItem 4).id
   $s = StateJson; $s.pendingMerges = @{ $id4 = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 7300 }; PutState $s
@@ -430,6 +443,10 @@ kept
   $out = RunWorker 'running'
   Check "owner's own Merge with running checks -> Needs you (unchanged)" ((NbState 4) -eq 'Needs you' -and (NbComments 4) -match 'still running: move it to Merge again' -and
     -not (Pending).Contains($id4) -and (Alerts 'Needs you: NB-4').Count -eq 3)
+  SetNbState 4 'Merge'; Enq 'plane-merge' $id4
+  $out = RunWorker 'nochecks'
+  Check "owner's own Merge with an empty rollup -> merged as before (no AUTO)" ((NbState 4) -eq 'Done' -and (Merges7)[-1].auto -eq '' -and
+    (Merges7)[-1].scenario -eq 'nochecks')
 
   # --- Phase 5 task 8: the chain and build completion --------------------------------------
   # The worker's own helpers (inside its try block) are pulled out of worker.ps1 by AST so
