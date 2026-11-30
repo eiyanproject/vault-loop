@@ -304,3 +304,101 @@ exit 0
     Remove-Item -Recurse -Force $jobDir -ErrorAction SilentlyContinue
   }
 }
+
+# --- Approving the build (design section 2) ------------------------------------------------
+
+# Label names on an item, resolved through the project's labels list.
+function Get-ItemLabels($proj, $item) {
+  $ids = @($item.labels | Where-Object { $_ })
+  if (-not $ids.Count) { return @() }
+  $byId = @{}; foreach ($l in @(Get-All "/projects/$($proj.id)/labels/")) { $byId["$($l.id)"] = "$($l.name)" }
+  return @($ids | ForEach-Object { $byId["$(if ($_ -is [string]) { $_ } else { $_.id })"] } | Where-Object { $_ })
+}
+
+function ConvertFrom-BuildHtml([string]$h) {
+  $t = $h -replace '(?i)<br\s*/?>', "`n" -replace '(?i)</p>|</li>|</h\d>', "`n" -replace '<[^>]+>', ''
+  return [System.Net.WebUtility]::HtmlDecode($t)
+}
+
+# True when someone other than the bot commented "auto-merge" on the Build plan.
+# Read from Plane every time, never cached.
+function Get-AutoMerge($proj, $plan) {
+  $me = (Get-Me).id
+  foreach ($c in @(Get-All "/projects/$($proj.id)/issues/$($plan.id)/comments/")) {
+    if ("$($c.created_by)" -eq "$me") { continue }
+    if ((ConvertFrom-BuildHtml "$($c.comment_html)") -match '(?i)\bauto-merge\b') { return $true }
+  }
+  return $false
+}
+
+# The build in a project: its Build plan, Modules (in the order Plane lists them, or by
+# created_at when every module has one), items per module by sequence_id, the decision
+# items, the "Deploy + Release gate" item (also the last item of the last module), the
+# auto-merge flag and the repo from the plan's "Repo:" line. $null without a build-plan item.
+function Get-Build($proj) {
+  $labelName = @{}; foreach ($l in @(Get-All "/projects/$($proj.id)/labels/")) { $labelName["$($l.id)"] = "$($l.name)" }
+  $issues = @(Get-All "/projects/$($proj.id)/issues/")
+  $has = { param($i, [string]$n) @($i.labels | ForEach-Object { $labelName["$_"] }) -contains $n }
+  $plan = @($issues | Where-Object { & $has $_ 'build-plan' } | Sort-Object { [int]$_.sequence_id })[0]
+  if (-not $plan) { return $null }
+  $byId = @{}; foreach ($i in $issues) { $byId["$($i.id)"] = $i }
+  $mods = @(Get-All "/projects/$($proj.id)/modules/")
+  if ($mods.Count -gt 1 -and -not @($mods | Where-Object { -not $_.created_at }).Count) { $mods = @($mods | Sort-Object { [datetime]$_.created_at }) }
+  $modules = @(foreach ($m in $mods) {
+    $items = @(Get-All "/projects/$($proj.id)/modules/$($m.id)/module-issues/" | ForEach-Object { $x = $byId["$($_.id)"]; if ($x) { $x } else { $_ } })
+    @{ Id = $m.id; Name = "$($m.name)"; Goal = "$($m.description)"; Items = @($items | Sort-Object { [int]$_.sequence_id }) }
+  })
+  $repo = ''
+  if ((ConvertFrom-BuildHtml "$($plan.description_html)") -match '(?m)^\s*Repo:\s*([\w.-]+/[\w.-]+)\s*\((public|private)\)') { $repo = $Matches[1] }
+  return [pscustomobject]@{
+    Proj = $proj; Plan = $plan; Modules = $modules
+    Decisions = @($issues | Where-Object { & $has $_ 'decision' } | Sort-Object { [int]$_.sequence_id })
+    Gate = @($issues | Where-Object { $_.name -eq 'Deploy + Release gate' })[0]
+    AutoMerge = (Get-AutoMerge $proj $plan); Repo = $repo
+  }
+}
+
+# An Approved Build plan: create the repo (once), then In review. $f is Find-PlaneItem's result.
+# The create-repo step holds the GitHub token only; "ours" is a bot comment on the Build plan.
+function Invoke-BuildStart($job, $f) {
+  $proj = $f.proj; $item = $f.item; $key = $f.key
+  $needsYou = {
+    param([string]$why, [string]$status)
+    try { Set-ItemState $proj $item 'Needs you'; Add-ItemComment $proj $item "vault-loop: $why." }
+    catch { Log "  (could not move $key to Needs you: $($_.Exception.Message))" }
+    return @{ status = $(if ($status) { $status } else { 'done' }); detail = "${key}: needs you - $why"; outcome = 'needs-you'
+              alert = @{ title = "Needs you: $key"; msg = $why; priority = 'high'; tags = 'raising_hand'; click = $f.url } }
+  }
+  try {
+    $text = ConvertFrom-BuildHtml "$($item.description_html)"
+    if ($text -notmatch '(?m)^\s*Repo:\s*([\w.-]+/[\w.-]+)\s*\((public|private)\)') { return & $needsYou "the Build plan has no 'Repo: owner/name (public|private)' line" }
+    $repo = $Matches[1]; $vis = $Matches[2]
+    $me = (Get-Me).id
+    $ours = @(Get-All "/projects/$($proj.id)/issues/$($item.id)/comments/" | Where-Object {
+      "$($_.created_by)" -eq "$me" -and (ConvertFrom-BuildHtml "$($_.comment_html)") -match "vault-loop: created repo $([regex]::Escape($repo))(\s|$)" }).Count -gt 0
+    if (-not $ours) {
+      $ghToken = Get-Secret 'github-token' 'gh auth token'
+      if (-not $ghToken) { throw "no GitHub token: put one in $ConfigDir\github-token or sign in with gh" }
+      # Exit 4: the repo already exists.
+      $c = Invoke-Agent 'create-repo' @() @{ GH_TOKEN = $ghToken; REPO = $repo; VIS = $vis } @'
+set -e
+if gh repo view "$REPO" >/dev/null 2>&1; then echo "the repo $REPO already exists"; exit 4; fi
+gh repo create "$REPO" --"$VIS" --add-readme
+echo "created $REPO"
+'@
+      if ($c.Code -eq 4) { return & $needsYou "repo exists and this build didn't create it: pick another name or delete it ($repo). Change the Repo line, then move this item to Approved again" }
+      if ($c.Code -ne 0) { throw "create-repo failed (exit $($c.Code)): $("$($c.Out)".Trim())" }
+      Add-ItemComment $proj $item "vault-loop: created repo $repo"
+    }
+    $row = @(Read-Registry $registryPath) | Where-Object { $_.Identifier -eq $proj.identifier } | Select-Object -First 1
+    if ($row) { Set-RegistryCell $registryPath $proj.identifier 'Repo' "``$repo``" | Out-Null }
+    Set-ItemState $proj $item 'In review'
+    $name = ("$($item.name)" -replace '^Build plan:\s*', '')
+    return @{ status = 'done'; detail = "${key}: build started, repo $repo$(if ($ours) { ' (already created)' })"; outcome = 'build-started'
+              alert = @{ title = "Build started: $name"; msg = "$repo is ready; the first Module is next"; priority = 'default'; tags = 'rocket'; click = $f.url } }
+  } catch {
+    $err = "$($_.Exception.Message)"
+    if ($err.Length -gt 1500) { $err = $err.Substring(0, 1500) + '...' }
+    return & $needsYou "starting the build failed: $err" 'failed'
+  }
+}

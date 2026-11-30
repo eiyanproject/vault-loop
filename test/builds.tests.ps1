@@ -222,6 +222,67 @@ kept
   $out = Run (Fixture 'half' $rHalf)
   Check "plan: Plane fails part-way -> the next scan runs no second plan" (@(Calls | Where-Object step -eq 'plan').Count -eq $planCalls -and
     (Note 'Wishlist/Half.md') -match '(?m)^status: open$')
+
+  # --- Phase 5 task 5: approving the Build plan creates the repo, once ---------------------
+  . (Join-Path $root 'pc\builds.ps1')
+  Set-PlaneClient $plane.Url 'ws' $planeToken
+  $hdr = @{ 'X-Api-Key' = $planeToken }
+  function Api5([string]$method, [string]$path, $body = $null) {
+    $p = @{ Method = $method; Uri = "$($plane.Url)/api/v1/workspaces/ws$path"; Headers = $hdr }
+    if ($body) { $p.Body = ($body | ConvertTo-Json -Depth 5); $p.ContentType = 'application/json' }
+    Invoke-RestMethod @p
+  }
+  function ApproveBuild([string]$repoMode) {
+    $np = Proj 'NB'; $bpi = @($np.issues | Where-Object sequence_id -eq 1)[0]
+    $ap = @($np.states | Where-Object name -eq 'Approved')[0].id
+    Api5 PATCH "/projects/$($np.id)/issues/$($bpi.id)/" @{ state = $ap } | Out-Null
+    Invoke-RestMethod -Method Post "$($n8n.Url)/_enqueue" -ContentType 'application/json' -Body (@{ kind = 'plane-item'; ref = $bpi.id } | ConvertTo-Json) | Out-Null
+    $env:FAKE_REPO = $repoMode
+    & pwsh @wk 2>&1 | Out-String | Out-Null
+  }
+  function BpState { $np = Proj 'NB'; $i = @($np.issues | Where-Object sequence_id -eq 1)[0]; @($np.states | Where-Object id -eq $i.state)[0].name }
+  function RepoCalls { @(Calls | Where-Object step -eq 'create-repo') }
+  function BpComments { @((Api5 GET "/projects/$((Proj 'NB').id)/issues/$(@((Proj 'NB').issues | Where-Object sequence_id -eq 1)[0].id)/comments/").results) }
+  Remove-Item (Join-Path $cfgDir 'state.json') -ErrorAction SilentlyContinue
+
+  ApproveBuild 'exists-other'
+  $cm = [System.Net.WebUtility]::HtmlDecode((BpComments | ForEach-Object { $_.comment_html }) -join ' ')
+  Check "build: repo exists, not ours -> Needs you, nothing created" ((BpState) -eq 'Needs you' -and (RepoCalls).Count -eq 1 -and
+    -not (Test-Path (Join-Path $dockerRoot 'repos.log')) -and $cm -match "repo exists and this build didn't create it: pick another name or delete it" -and
+    $cm -notmatch 'created repo' -and (Alerts 'Needs you: NB-1').Count -eq 1 -and
+    [System.IO.File]::ReadAllText((Join-Path $vault 'Systems.md')) -match '(?m)^\| news \| News Bulletin \| - \|')
+
+  ApproveBuild 'new'
+  $repoLog = @(Get-Content (Join-Path $dockerRoot 'repos.log') -ErrorAction SilentlyContinue)
+  $cm = @(BpComments | Where-Object { $_.comment_html -match 'vault-loop: created repo o/news-bulletin' })
+  Check "build: approve -> repo created once, Build plan In review, registry Repo set, alert" (
+    $repoLog.Count -eq 1 -and $repoLog[0] -match 'o/news-bulletin public' -and (RepoCalls).Count -eq 2 -and (BpState) -eq 'In review' -and $cm.Count -eq 1 -and
+    [System.IO.File]::ReadAllText((Join-Path $vault 'Systems.md')) -match '(?m)^\| news \| News Bulletin \| `o/news-bulletin` \| `NB` \|' -and
+    (Alerts 'Build started: News Bulletin').Count -eq 1)
+
+  ApproveBuild 'exists-other'
+  Check "build: approve again -> repo step skipped (ours)" ((RepoCalls).Count -eq 2 -and @(Get-Content (Join-Path $dockerRoot 'repos.log')).Count -eq 1 -and
+    (BpState) -eq 'In review' -and @(BpComments | Where-Object { $_.comment_html -match 'created repo' }).Count -eq 1 -and (Alerts 'Build started: News Bulletin').Count -eq 2)
+
+  $rc = (RepoCalls)[-1]
+  Check "build: keys - create-repo GitHub only" ((@($rc.env) -contains 'GH_TOKEN') -and (@($rc.env) -notcontains 'CLAUDE_CODE_OAUTH_TOKEN') -and
+    (@($rc.env | Where-Object { $_ -match 'PLANE|CLAUDE' }).Count -eq 0) -and -not $rc.secretOnCmd -and @($rc.mounts).Count -eq 0)
+
+  $np = Proj 'NB'; $bpi = @($np.issues | Where-Object sequence_id -eq 1)[0]
+  Check "build: auto-merge off without the comment" ((Get-AutoMerge $np $bpi) -eq $false)
+  Api5 POST "/projects/$($np.id)/issues/$($bpi.id)/comments/" @{ comment_html = '<p>vault-loop: auto-merge is off unless the owner comments it.</p>' } | Out-Null
+  Check "build: bot's own comment saying auto-merge doesn't count" ((Get-AutoMerge $np $bpi) -eq $false)
+  Invoke-RestMethod -Method Post "$($plane.Url)/_comment" -ContentType 'application/json' -Body (@{ project = $np.id; issue = $bpi.id; comment_html = '<p>Please use Auto-Merge.</p>'; created_by = 'u-owner' } | ConvertTo-Json) | Out-Null
+  Check "build: auto-merge on with the owner's comment" ((Get-AutoMerge $np $bpi) -eq $true)
+
+  $b = Get-Build $np
+  Check "build: Get-Build shape - modules in order, items by sequence, decisions, gate, repo" (
+    $b.Plan.id -eq $bpi.id -and (@($b.Modules | ForEach-Object Name) -join '|') -eq 'Phase 1 - one keyword|Phase 2 - many keywords' -and
+    $b.Modules[0].Goal -eq 'One keyword from one source.' -and (@($b.Modules[0].Items | ForEach-Object name) -join '|') -eq 'Fetch one source|Show the page' -and
+    (@($b.Modules[1].Items | ForEach-Object name) -join '|') -eq 'Add keywords|Deploy + Release gate' -and
+    @($b.Decisions).Count -eq 1 -and $b.Decisions[0].name -eq 'Pick the name' -and $b.Gate.name -eq 'Deploy + Release gate' -and
+    $b.AutoMerge -eq $true -and $b.Repo -eq 'o/news-bulletin' -and $b.Proj.id -eq $np.id -and
+    $null -eq (Get-Build (Proj 'ALP')) -and (@(Get-ItemLabels $np $bpi) -join ',') -eq 'build-plan')
 } finally {
   foreach ($f in $plane, $n8n) { Stop-Process -Id $f.Proc.Id -Force -ErrorAction SilentlyContinue }
   Remove-Item Env:\FAKE_DOCKER_ROOT, Env:\FAKE_PLAN -ErrorAction SilentlyContinue

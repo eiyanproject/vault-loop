@@ -86,6 +86,39 @@ function Add-RegistryRow([string]$path, [hashtable]$row) {
   Move-Item -Force $tmp $path
 }
 
+# Sets one cell of the registry row whose Plane project identifier is $identifier
+# (e.g. Repo -> "`o/name`"). Keeps the file's line endings, no BOM; false if no such row/column.
+function Set-RegistryCell([string]$path, [string]$identifier, [string]$column, [string]$value) {
+  if (-not (Test-Path -LiteralPath $path)) { throw "registry not found: $path" }
+  $text = [System.IO.File]::ReadAllText($path)
+  $nl = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+  $lines = [System.Collections.Generic.List[string]]($text -split "`r?`n")
+  $start = -1
+  for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^##\s+For the loop\s*$') { $start = $i; break } }
+  if ($start -lt 0) { throw "no '## For the loop' section in $path" }
+  $header = $null
+  for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+    $l = $lines[$i].Trim()
+    if ($l -match '^##\s') { break }
+    if (-not $l.StartsWith('|')) { if ($header -and $l -ne '') { break }; continue }
+    $cells = @($l.Trim('|').Split('|') | ForEach-Object { $_.Trim() })
+    if (-not $header) { $header = $cells; continue }
+    if ($l -match '^\|[\s:|-]+\|$') { continue }
+    $pi = [array]::FindIndex([string[]]$header, [Predicate[string]]{ param($h) $h -ieq 'Plane project' })
+    $ci = [array]::FindIndex([string[]]$header, [Predicate[string]]{ param($h) $h -ieq $column })
+    if ($pi -lt 0 -or $ci -lt 0 -or $pi -ge $cells.Count -or $ci -ge $cells.Count) { continue }
+    if (($cells[$pi] -replace '`', '').Trim() -ieq $identifier) {
+      $cells[$ci] = $value
+      $lines[$i] = '| ' + ($cells -join ' | ') + ' |'
+      $tmp = "$path.vault-loop.tmp"
+      [System.IO.File]::WriteAllText($tmp, ($lines -join $nl), [System.Text.UTF8Encoding]::new($false))
+      Move-Item -Force $tmp $path
+      return $true
+    }
+  }
+  return $false
+}
+
 # --- Plane API client ------------------------------------------------------------
 # Set-PlaneClient once, then Invoke-Plane / Get-All. Plane limits each API token
 # (API_KEY_RATE_LIMIT, 60/minute by default); on 429 Invoke-Plane waits as long as

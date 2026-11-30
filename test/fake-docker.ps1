@@ -7,6 +7,7 @@
 #                              | slow (runs until `kill <name>`, 30 s at most)
 #   $env:FAKE_FETCH_FAIL       set: the "fetch" step fails like a clone of a missing repo
 #   $env:FAKE_MERGE            what the "merge" step does (see below)
+#   $env:FAKE_REPO             what the "create-repo" step does: new | exists-ours | exists-other (exit 4); creations go to repos.log
 #   $env:FAKE_PLAN             the "plan" step copies this roadmap file to /job/roadmap.json
 #                              (and keeps /job/prompt.md and /job/idea.md in last-plan\)
 #
@@ -120,6 +121,14 @@ switch ($step) {
     foreach ($f in 'prompt.md', 'idea.md') { if (Test-Path (HostPath "/job/$f")) { Copy-Item (HostPath "/job/$f") (Join-Path $keep $f) -Force } }
     if ($env:FAKE_PLAN) { Copy-Item $env:FAKE_PLAN (HostPath '/job/roadmap.json') -Force }
     Put '/job/claude.json' (@{ type = 'result'; subtype = 'success'; is_error = $false; result = 'planned'; session_id = 'sess-plan' } | ConvertTo-Json)
+    exit 0
+  }
+  'create-repo' {
+    # $env:FAKE_REPO: new (default) creates it | exists-ours | exists-other: `gh repo view`
+    # finds it, exit 4. Whether it is "ours" is the worker's call, made before the step runs.
+    if ($env:FAKE_REPO -in 'exists-ours', 'exists-other') { Write-Output "the repo $($env:REPO) already exists"; exit 4 }
+    Add-Content (Join-Path $root 'repos.log') "$($env:REPO) $($env:VIS)"
+    Write-Output "created $($env:REPO)"
     exit 0
   }
   'publish' {

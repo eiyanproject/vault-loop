@@ -672,6 +672,8 @@ esac
     if ($f.state -eq 'Merge') { return Invoke-Merge $job }
     $proj = $f.proj; $item = $f.item; $key = $f.key; $itemUrl = $f.url; $stateName = $f.state
     if ($stateName -ne 'Approved') { return @{ status = 'done'; detail = "${key} is '$stateName', not Approved: skipped" } }
+    # Builds first: a Build plan has no registry Repo until its repo is created.
+    if ((Get-ItemLabels $proj $item) -contains 'build-plan') { return Invoke-BuildStart $job $f }
 
     $row = @(Read-Registry $registryPath) | Where-Object { $_.Identifier -eq $proj.identifier } | Select-Object -First 1
     $why = if (-not $row) { "project $($proj.identifier) is not in the registry" }
