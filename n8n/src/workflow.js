@@ -6,7 +6,8 @@
 //
 // Queue: the n8n data table `loop_jobs` (created by n8n/setup-n8n.sh).
 //   job_key  kind:ref - at most one queued/running job per key
-//   kind     triage | scan | plane-item   (scan: look for notes marked status: ready)
+//   kind     triage | scan | plane-item | plane-merge
+//            (scan: look for notes marked status: ready; plane-merge: merge an item's PR)
 //   source   syncthing | run-now | sweep | plane
 //   ref      vault-relative note path, or Plane work item id
 //   status   queued | running | done | failed
@@ -100,18 +101,23 @@ node('Plane webhook', 'n8n-nodes-base.webhook', 2, {
 
 code('Plane: approved items', `
 // Plane sends every work item event. Keep only items whose state is
-// "Approved" (by name). If the payload carries no state name, queue a
-// plane-item job anyway and let the worker read the item from Plane's API:
-// a missed approval costs more than an extra check.
+// "Approved" (a coding job) or "Merge" (merge its PR), by name. If the payload
+// carries no state name, queue a plane-item job anyway and let the worker read
+// the item from Plane's API (it merges if the item is in Merge): a missed
+// approval costs more than an extra check.
 const out = [];
 for (const item of $input.all()) {
   const body = item.json.body || item.json;
   if (body.event !== 'issue' && body.event !== 'work_item') continue;
   if (body.action === 'deleted') continue;
   const d = body.data || {};
-  const stateName = (d.state && d.state.name) || (d.state_detail && d.state_detail.name) || d.state__name || '';
-  if (stateName && stateName.toLowerCase() !== 'approved') continue;
+  const stateName = ((d.state && d.state.name) || (d.state_detail && d.state_detail.name) || d.state__name || '').toLowerCase();
   if (!d.id) continue;
+  if (stateName === 'merge') {
+    out.push({ json: { kind: 'plane-merge', source: 'plane', ref: d.id, detail: 'moved to Merge' } });
+    continue;
+  }
+  if (stateName && stateName !== 'approved') continue;
   out.push({ json: {
     kind: 'plane-item', source: 'plane', ref: d.id,
     detail: stateName ? 'moved to Approved' : 'state not in payload; worker checks it',

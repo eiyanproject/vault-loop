@@ -76,7 +76,8 @@ Text after the table.
     $out = & $run
     Check "plan lists both projects to create" (([regex]::Matches($out, 'create project')).Count -eq 2)
     Check "plan reuses Plane's own Done state" ($out -notmatch 'state Done\s+create')
-    Check "plan counts 20 changes" ($out -match '20 change\(s\) to make')
+    # per project: create it, 6 states (Done is Plane's own), 4 labels
+    Check "plan counts 22 changes" ($out -match '22 change\(s\) to make')
     Check "plan skips a row without an identifier" ($out -match 'skip\s+row without a Plane identifier')
     Check "plan ignores tables outside its section" ($out -notmatch 'GAM')
     Check "plan makes no writes" ((& $writes) -eq 0)
@@ -90,7 +91,7 @@ Text after the table.
     Check "apply says when it had to change a name" ($out -match "create project 'beta two' \(Plane allows no special characters\)")
     foreach ($p in $store.projects) {
       $names = @($p.states | ForEach-Object name)
-      Check "$($p.identifier) has all six loop states" (@('Proposed','Approved','Agent working','In review','Needs you','Done' | Where-Object { $names -notcontains $_ }).Count -eq 0)
+      Check "$($p.identifier) has all seven loop states" (@('Proposed','Approved','Agent working','In review','Merge','Needs you','Done' | Where-Object { $names -notcontains $_ }).Count -eq 0)
       Check "$($p.identifier) has one Done" (@($names | Where-Object { $_ -eq 'Done' }).Count -eq 1)
       $defaults = @($p.states | Where-Object default)
       Check "$($p.identifier) default state is Proposed, only" ($defaults.Count -eq 1 -and $defaults[0].name -eq 'Proposed')

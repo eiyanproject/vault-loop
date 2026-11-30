@@ -1,8 +1,8 @@
 # Phase 4: Approved items become pull requests
 
 When you move a Plane work item to **Approved**, the PC worker has Claude Code
-make the change in that system's repo and opens a pull request. It never
-merges: you review, merge and deploy.
+make the change in that system's repo and opens a pull request. It merges only
+when you move the item to **Merge** after reviewing it; you deploy.
 
 ## How a coding job runs
 
@@ -35,6 +35,33 @@ note (`status: in-review`, `pr: [...]`, a `## Loop` line).
 | Usage limit hit | back to **Approved** (Plane's webhook re-queues it), comment | failed; coding paused until the reset time Claude gave |
 | System has no repo, or several | **Needs you**, asks which | done, no containers |
 | Item not Approved | unchanged | done, skipped |
+
+## Merging from Plane
+
+Review the PR (the item's **Pull request** link opens it), then move the item
+to **Merge**. n8n queues a `plane-merge` job, and the worker runs one short
+**merge** container (GitHub token only, no Claude) that:
+
+1. checks the PR: still open, no conflicts, no failed or still-running checks
+2. squash-merges it (one commit on the base branch, titled `<item> <name> (#n)`)
+3. deletes its `loop/` branch (only branches starting with `loop/`)
+
+Then the item goes to **Done**, a comment says what happened, the ticket note
+gets `status: done` (`fixed` for an error ticket) and a `## Loop` line, and the
+phone gets **Merged: `<item>`**. Merging needs no Claude, so it isn't held by
+the daily cap or a usage-limit pause.
+
+| Outcome | Plane item | Job |
+|---|---|---|
+| Merged (or you had already merged it on GitHub) | **Done**, note done | done |
+| Conflicts, failed or running checks, PR closed | **Needs you**, reason as a comment | done |
+| No PR linked, several, or one outside the system's repo | **Needs you**, nothing merged | done |
+| The merge step fails (GitHub error) | **Needs you**, error as a comment | failed |
+| Item not in Merge any more | unchanged | done, skipped |
+
+From **Needs you**, fix the cause and move the item to **Merge** again. Merging
+on GitHub yourself still works: move the item to Done afterwards, or to Merge,
+which notices it is merged and only tidies up.
 
 The registry (`docs/PHASE1.md` section 3) needs a `Repo` column with exactly one
 backticked `owner/name` per system that takes coding jobs, and may have a
@@ -101,6 +128,8 @@ ntfy token that may publish to that topic, asked for at a hidden prompt):
 | When | Title | Priority |
 |---|---|---|
 | A PR was opened | PR ready: `<item>` (opens the PR) | default |
+| A PR was merged from Plane | Merged: `<item>` (opens the PR) | default |
+| A merge was refused or failed | Needs you: `<item>` (opens the item) | high |
 | An item went to Needs you (question, no change, several repos) | Needs you: `<item>` (opens the item) | high |
 | A ready note has no or an unknown system | Needs you: `<note>` | high |
 | A coding run failed | Coding failed: `<item>` | high |
@@ -121,7 +150,8 @@ send gets two tries of 20 seconds; if both fail, the log says `alert failed afte
 `pwsh -File test\coding.tests.ps1` runs the worker against `test\fake-n8n.py`,
 `test\fake-plane.py` and `test\fake-docker.ps1` (which acts out the three steps):
 the happy path, which step gets which key and that no secret reaches a command
-line or log, needs-you, no commits, errors, a failed clone, two repos, not Approved, one job per
+line or log, needs-you, no commits, errors, a failed clone, merging (merged, already merged,
+conflicts, failing checks, no PR, a PR in another repo, a failed merge), two repos, not Approved, one job per
 run, the daily cap and the usage-limit pause. `test/run-n8n.sh` checks n8n's
 `kinds` filter. **Not covered:** a real Claude run, a real clone/push/PR, and
 Plane's real API (checked against Plane 1.5.0's code only). The first live

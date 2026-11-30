@@ -43,6 +43,10 @@ real Plane, queue, container, Claude or scheduled task).
   never get a GitHub token, and the steps that hold the GitHub token never run
   Claude. Secrets go into containers as `-e NAME` valued from the environment,
   never on a command line.
+- The loop merges only a PR linked on a Plane item that the owner moved to
+  **Merge**, and only in that system's registry repo. The worker re-reads the
+  item's state from Plane's API before merging, so a forged webhook can't merge.
+  Claude never merges.
 
 ## Observability
 

@@ -74,6 +74,12 @@ post plane '{"event":"issue","action":"updated","data":{"id":"item-2","state":{"
 rq "non-approved item ignored" '[.[]|select(.ref=="item-2")]|length' "0"
 post plane '{"event":"project","action":"updated","data":{"id":"p-1"}}' >/dev/null
 rq "non-item event ignored" 'length' "1"
+post plane '{"event":"issue","action":"updated","data":{"id":"item-m","state":{"name":"Merge"}}}' >/dev/null
+rq "item moved to Merge queues a merge job" '[.[]|select(.ref=="item-m" and .status=="queued" and .kind=="plane-merge")]|length' "1"
+# take it off the queue so the jobs/next checks below see only item-1
+post jobs/next '{"kinds":["plane-merge"]}' -H "X-Worker-Token: $(cat /tmp/worker-token)" >/dev/null
+post jobs/report "{\"id\":$(jq -r '.job.id' /tmp/body),\"status\":\"done\"}" -H "X-Worker-Token: $(cat /tmp/worker-token)" >/dev/null
+rq "merge job reported done" '.[]|select(.ref=="item-m")|.status' "done"
 
 # Worker API
 eq "next job needs the token" "$(post jobs/next '{}')" "403"

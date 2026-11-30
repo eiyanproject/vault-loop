@@ -40,7 +40,7 @@ Use **one workspace** (an existing one is fine) and **one project per system**.
 - A roadmap is the **Modules** inside that system's project, not a separate
   project.
 - Every project uses the same states, so n8n only has to recognise one set:
-  Proposed → Approved → Agent working → In review → Done, plus Needs you.
+  Proposed → Approved → Agent working → In review → Merge → Done, plus Needs you.
 
 ### A second workspace only for things the agent must never touch
 

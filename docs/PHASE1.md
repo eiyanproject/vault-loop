@@ -78,7 +78,7 @@ It reads the registry's `## For the loop` table by column header: `System`
 (the id notes use), `Plane project` (a backticked identifier), and an optional
 `Name` for the project's display name. Plane allows no `& + , : ; $ ^ { } * = ?
 @ # | ' < > . ( ) % ! -` in a name, so those become spaces. It creates each
-missing project, adds the six states
+missing project, adds the seven states
 (reusing Plane's own `Done`, making `Proposed` the default) and the four
 labels. It never deletes or renames anything (an existing project with another name
 is reported, for you to rename in Plane) and is safe to re-run - a new
@@ -95,7 +95,7 @@ By hand, in the Plane web UI, the same is:
 2. **One project per registry row**, with a short identifier (`LRN`, `MON`,
    `VNC` ...). Write it into the registry.
 3. **States, the same in every project** (*Project settings → States*):
-   `Proposed`, `Approved`, `Agent working`, `In review`, `Done`, `Needs you`.
+   `Proposed`, `Approved`, `Agent working`, `In review`, `Merge`, `Done`, `Needs you`.
    The names matter: n8n queues a coding job when an item's state is named
    exactly **Approved**.
 4. **Labels**, the same in every project: `change`, `project`, `incident`,
@@ -112,7 +112,7 @@ item between two states.
 ## Done when
 
 - Every registry row has a repo (or is marked planned) and a Plane project
-  with the six states.
+  with the seven states.
 - The inbox vault's status list has `ready`, `queued`, `in-progress`,
   `in-review`.
 - The bot account exists in the workspace with an API token.

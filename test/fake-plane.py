@@ -138,6 +138,8 @@ class H(BaseHTTPRequestHandler):
                         return self.send(400, {"state": ["State is not valid"]})
                     item.update(b)
                     return self.send(200, item)
+            if len(rest) == 4 and rest[3] in ("links", "comments") and method == "GET":
+                return self.send(200, page(item.get(rest[3], [])))
             if len(rest) == 4 and rest[3] in ("links", "comments") and method == "POST":
                 b = self.body()
                 entry = {"id": str(uuid.uuid4()), **b}

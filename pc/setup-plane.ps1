@@ -5,7 +5,7 @@
 .DESCRIPTION
   Reads the "## For the loop" table in the inbox vault's registry note (one row
   per system: System | Repo | Plane project) and makes sure each row has a Plane
-  project with the loop's six states and four labels (docs/PHASE1.md).
+  project with the loop's seven states and four labels (docs/PHASE1.md).
 
   Prints the plan and changes nothing unless -Apply is given. Safe to re-run: it
   only adds what is missing. It never deletes or renames a project, state or
@@ -32,13 +32,15 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'loop-common.ps1')
 
-# The loop's states. Names matter: n8n queues a coding job on exactly "Approved".
+# The loop's states. Names matter: n8n queues a coding job on exactly "Approved"
+# and a merge job on exactly "Merge".
 # Plane wants every state in a group; "Proposed" becomes each project's default.
 $States = @(
   @{ name = 'Proposed';      group = 'backlog';   color = '#A3A3A3'; default = $true }
   @{ name = 'Approved';      group = 'unstarted'; color = '#3F76FF' }
   @{ name = 'Agent working'; group = 'started';   color = '#F59E0B' }
   @{ name = 'In review';     group = 'started';   color = '#8B5CF6' }
+  @{ name = 'Merge';         group = 'started';   color = '#0EA5E9' }
   @{ name = 'Needs you';     group = 'started';   color = '#EF4444' }
   @{ name = 'Done';          group = 'completed'; color = '#16A34A' }
 )

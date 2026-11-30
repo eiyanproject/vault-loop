@@ -97,7 +97,7 @@ try {
   Check "ok: PR linked on the item" (@($it.links | Where-Object url -eq 'https://github.com/o/alpha/pull/7').Count -eq 1)
   Check "ok: a comment names the PR and session" (@($it.comments | Where-Object comment_html -match 'pull/7' | Where-Object comment_html -match 'sess-ok').Count -eq 1)
   $n = Note 'Improvements/Do it.md'
-  Check "ok: note in-review with pr: and a Loop line" ($n -match '(?m)^status: in-review$' -and $n -match 'pr: \[https://github.com/o/alpha/pull/7\]' -and $n -match 'review and merge it')
+  Check "ok: note in-review with pr: and a Loop line" ($n -match '(?m)^status: in-review$' -and $n -match 'pr: \[https://github.com/o/alpha/pull/7\]' -and $n -match 'move ALP-1 to Merge')
   $c = Calls | Where-Object { $_.step }
   $fetch = @($c | Where-Object step -eq 'fetch')[0]; $code = @($c | Where-Object step -eq 'code')[0]; $pub = @($c | Where-Object step -eq 'publish')[0]
   Check "keys: fetch gets GitHub only" (($fetch.env -contains 'GH_TOKEN') -and -not ($fetch.env -contains 'CLAUDE_CODE_OAUTH_TOKEN'))
@@ -214,6 +214,64 @@ try {
   Enqueue $i9.id
   $out = Run 'ok'
   Check "paused: coding waits, says why" (@(Jobs | Where-Object { $_.ref -eq $i9.id -and $_.status -eq 'queued' }).Count -eq 1 -and $out -match 'paused for the usage limit')
+
+  # --- merging from Plane (coding is still paused: merges go through anyway) ---------
+  function EnqueueMerge([string]$ref) {
+    Invoke-RestMethod -Method Post "$($n8n.Url)/_enqueue" -ContentType 'application/json' -Body (@{ kind = 'plane-merge'; ref = $ref } | ConvertTo-Json) | Out-Null
+  }
+  function Set-State([string]$ident, $it, [string]$name) { Api PATCH "/projects/$((Proj $ident).id)/issues/$($it.id)/" @{ state = (StateId $ident $name) } | Out-Null }
+  function Merges { @(Get-Content (Join-Path $dockerRoot 'merges.log') -ErrorAction SilentlyContinue | ForEach-Object { $_ | ConvertFrom-Json }) }
+  function MergeItem([string]$name, [string]$prUrl, [string]$noteRef) {
+    $it = New-ApprovedItem 'ALP' $name $noteRef
+    if ($prUrl) { Api POST "/projects/$((Proj 'ALP').id)/issues/$($it.id)/links/" @{ title = 'Pull request'; url = $prUrl } | Out-Null }
+    Set-State 'ALP' $it 'Merge'; EnqueueMerge $it.id
+    return $it
+  }
+  function RunMerge([string]$scenario) { $env:FAKE_MERGE = $scenario; try { Run 'ok' } finally { Remove-Item Env:\FAKE_MERGE -ErrorAction SilentlyContinue } }
+
+  Set-State 'ALP' $i1 'Merge'; EnqueueMerge $i1.id
+  $out = RunMerge 'ok'
+  $jm = @(Jobs | Where-Object { $_.ref -eq $i1.id -and $_.kind -eq 'plane-merge' })[0]
+  Check "merge: job done, says squash and branch deleted" ($jm.status -eq 'done' -and $jm.detail -match 'merged \(squash\)' -and $jm.detail -match 'deleted branch loop/')
+  Check "merge: runs while coding is paused (the coding job still waits)" (@(Jobs | Where-Object { $_.ref -eq $i9.id -and $_.status -eq 'queued' }).Count -eq 1)
+  Check "merge: item moved to Done" ((StateOf 'ALP' 1) -eq 'Done')
+  Check "merge: the item's PR, in the system's repo" (@(Merges)[-1].pr -eq 'https://github.com/o/alpha/pull/7' -and @(Merges)[-1].repo -eq 'o/alpha')
+  Check "merge: a comment says so" (@((Item 'ALP' 1).comments | Where-Object comment_html -match 'merged \(squash\)').Count -eq 1)
+  $n = Note 'Improvements/Do it.md'
+  Check "merge: note done with a Loop line" ($n -match '(?m)^status: done$' -and $n -match 'merged ALP-1')
+  Check "alert: Merged, linked to the PR" (@(Captures | Where-Object { $q = [uri]::UnescapeDataString($_.query); $q -match 'title=Merged: ALP-1' -and $q -match 'click=https://github.com/o/alpha/pull/7' }).Count -eq 1)
+  $mc = @(Calls | Where-Object step -eq 'merge')[-1]
+  Check "keys: merge gets GitHub only, nothing on the command line" (($mc.env -contains 'GH_TOKEN') -and -not ($mc.env -contains 'CLAUDE_CODE_OAUTH_TOKEN') -and -not $mc.secretOnCmd)
+
+  Write-Note 'Errors/Broken.md' "---`ntype: error`nstatus: in-review`nsystems: [alpha]`n---`n# Broken`n"
+  $iE = MergeItem 'Broken' 'https://github.com/o/alpha/pull/9' 'Errors/Broken.md'
+  $out = RunMerge 'already'
+  Check "merge: already merged on GitHub -> Done" ((StateOf 'ALP' $iE.sequence_id) -eq 'Done' -and @(Jobs | Where-Object ref -eq $iE.id)[0].detail -match 'already merged')
+  Check "merge: an error note ends as fixed" ((Note 'Errors/Broken.md') -match '(?m)^status: fixed$')
+
+  $iC = MergeItem 'Conflicted' 'https://github.com/o/alpha/pull/10' $null
+  $out = RunMerge 'conflict'
+  Check "merge conflict: Needs you, reason as a comment" ((StateOf 'ALP' $iC.sequence_id) -eq 'Needs you' -and @((Item 'ALP' $iC.sequence_id).comments | Where-Object comment_html -match 'conflicts').Count -eq 1)
+  Check "alert: needs you for the conflict" (@(Captures | Where-Object { [uri]::UnescapeDataString($_.query) -match "title=Needs you: ALP-$($iC.sequence_id)" }).Count -eq 1)
+
+  $iK = MergeItem 'Red checks' 'https://github.com/o/alpha/pull/11' $null
+  $out = RunMerge 'checks'
+  Check "failing checks: Needs you" ((StateOf 'ALP' $iK.sequence_id) -eq 'Needs you' -and @((Item 'ALP' $iK.sequence_id).comments | Where-Object comment_html -match 'check').Count -eq 1)
+
+  $before = @(Merges).Count
+  $iN = MergeItem 'No PR' $null $null
+  $out = RunMerge 'ok'
+  Check "no PR linked: Needs you, nothing merged" ((StateOf 'ALP' $iN.sequence_id) -eq 'Needs you' -and @(Merges).Count -eq $before)
+  $iX = MergeItem 'Other repo' 'https://github.com/someone/else/pull/1' $null
+  $out = RunMerge 'ok'
+  Check "PR in another repo: Needs you, nothing merged" ((StateOf 'ALP' $iX.sequence_id) -eq 'Needs you' -and @(Merges).Count -eq $before -and @((Item 'ALP' $iX.sequence_id).comments | Where-Object comment_html -match 'someone/else').Count -eq 1)
+  $iW = New-ApprovedItem 'ALP' 'Still in review' $null; Set-State 'ALP' $iW 'In review'; EnqueueMerge $iW.id
+  $out = RunMerge 'ok'
+  Check "not in Merge: skipped, nothing merged" ((StateOf 'ALP' $iW.sequence_id) -eq 'In review' -and @(Merges).Count -eq $before -and @(Jobs | Where-Object ref -eq $iW.id)[0].detail -match 'not Merge')
+
+  $iF2 = MergeItem 'GitHub down' 'https://github.com/o/alpha/pull/12' $null
+  $out = RunMerge 'crash'
+  Check "merge step fails: job failed, Needs you with the error" (@(Jobs | Where-Object ref -eq $iF2.id)[0].status -eq 'failed' -and (StateOf 'ALP' $iF2.sequence_id) -eq 'Needs you' -and @((Item 'ALP' $iF2.sequence_id).comments | Where-Object comment_html -match 'bad gateway').Count -eq 1)
 } finally {
   foreach ($f in $plane, $n8n) { Stop-Process -Id $f.Proc.Id -Force -ErrorAction SilentlyContinue }
   Remove-Item Env:\FAKE_DOCKER_ROOT, Env:\FAKE_AGENT_SCENARIO -ErrorAction SilentlyContinue

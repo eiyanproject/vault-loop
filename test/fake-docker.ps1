@@ -4,6 +4,8 @@
 #
 #   $env:FAKE_DOCKER_ROOT      where volumes live and calls.log is written
 #   $env:FAKE_AGENT_SCENARIO   what the "code" step does: ok | needsyou | nochange | limit | error
+#   $env:FAKE_FETCH_FAIL       set: the "fetch" step fails like a clone of a missing repo
+#   $env:FAKE_MERGE            what the "merge" step does (see below)
 #
 # calls.log gets one JSON line per call: the step, the -e names (never values),
 # the mounts, and whether any argument contained a secret's value.
@@ -75,6 +77,19 @@ switch ($step) {
     }
     if ($mounts['/home/node/.claude']) { [System.IO.File]::WriteAllText((Join-Path $mounts['/home/node/.claude'] "$sid.jsonl"), '{}') }
     exit 0
+  }
+  'merge' {
+    # $env:FAKE_MERGE: ok (default) | already | conflict | checks | closed | crash
+    $sc = if ($env:FAKE_MERGE) { $env:FAKE_MERGE } else { 'ok' }
+    Add-Content (Join-Path $root 'merges.log') (@{ pr = $env:PR; repo = $env:REPO; scenario = $sc } | ConvertTo-Json -Compress)
+    switch ($sc) {
+      'ok'       { Write-Output 'merged'; Write-Output 'deleted branch loop/alp-1-x'; exit 0 }
+      'already'  { Write-Output 'already merged'; Write-Output 'branch loop/alp-1-x was already gone'; exit 0 }
+      'conflict' { Write-Output 'the PR has conflicts with its base branch'; exit 5 }
+      'checks'   { Write-Output '1 check(s) failed on the PR'; exit 6 }
+      'closed'   { Write-Output 'the PR was closed without merging'; exit 7 }
+      default    { Write-Output 'HTTP 502: bad gateway'; exit 1 }
+    }
   }
   'publish' {
     if ((Get-Content -Raw (HostPath '/work/commits')).Trim() -eq '0') { exit 3 }

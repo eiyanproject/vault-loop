@@ -504,6 +504,8 @@ try {
     $full = Join-Path $cfg.vault ($ref -replace '/', [System.IO.Path]::DirectorySeparatorChar)
     if (-not (Test-Path -LiteralPath $full)) { return }
     $note = Read-Note $full
+    # An error ticket ends as fixed, every other type as done.
+    if ($set['status'] -eq 'done' -and "$($note.Fm['type'])" -eq 'error') { $set['status'] = 'fixed' }
     if ($addPr) {
       $prs = @($note.Fm['pr'] | Where-Object { $_ }) + $addPr | Select-Object -Unique
       $set['pr'] = '[' + ($prs -join ', ') + ']'
@@ -511,17 +513,95 @@ try {
     Update-Note $full $note $set $line
   }
 
-  function Invoke-Coding($job) {
-    $itemId = "$($job.ref)"
-    $proj = $null; $item = $null
+  # A Plane item by id, searched across the projects: proj, item, key, url, state name.
+  function Find-PlaneItem([string]$itemId) {
     foreach ($p in @(if (-not $script:projects) { $script:projects = @(Get-All '/projects/') }; $script:projects)) {
       $r = Invoke-Plane GET "/projects/$($p.id)/issues/$itemId/" -Allow 404
-      if ($r -and -not ($r.PSObject.Properties.Name -contains 'HttpAllowed')) { $proj = $p; $item = $r; break }
+      if ($r -and -not ($r.PSObject.Properties.Name -contains 'HttpAllowed')) {
+        $key = "$($p.identifier)-$($r.sequence_id)"
+        return @{ proj = $p; item = $r; key = $key; url = "$($cfg.planeWebUrl)/$($cfg.workspace)/browse/$key/"
+                  state = (@(Get-All "/projects/$($p.id)/states/") | Where-Object { $_.id -eq $r.state } | Select-Object -First 1).name }
+      }
     }
-    if (-not $item) { return @{ status = 'done'; detail = "Plane item $itemId not found (deleted?)" } }
-    $key = "$($proj.identifier)-$($item.sequence_id)"
-    $itemUrl = "$($cfg.planeWebUrl)/$($cfg.workspace)/browse/$key/"
-    $stateName = (@(Get-All "/projects/$($proj.id)/states/") | Where-Object { $_.id -eq $item.state } | Select-Object -First 1).name
+    return $null
+  }
+
+  # An item moved to Merge: squash-merge its linked PR, delete the loop/ branch,
+  # move the item to Done and the note to done (fixed for an error). Anything
+  # that stops the merge (no PR, conflicts, failing checks) -> Needs you.
+  function Invoke-Merge($job) {
+    $f = Find-PlaneItem "$($job.ref)"
+    if (-not $f) { return @{ status = 'done'; detail = "Plane item $($job.ref) not found (deleted?)" } }
+    $proj = $f.proj; $item = $f.item; $key = $f.key; $itemUrl = $f.url
+    if ($f.state -ne 'Merge') { return @{ status = 'done'; detail = "${key} is '$($f.state)', not Merge: skipped" } }
+    $needsYou = {
+      param([string]$why, [string]$status)
+      try {
+        Set-ItemState $proj $item 'Needs you' | Out-Null; Add-ItemComment $proj $item "vault-loop could not merge: $why" | Out-Null
+        Update-TicketNote $item @{} "needs you on ${key}: could not merge - $why" $null | Out-Null
+      } catch { Log "  (could not move $key to Needs you: $($_.Exception.Message))" }
+      return @{ status = $status; detail = "${key}: not merged - $why"
+                alert = @{ title = "Needs you: $key"; msg = "Not merged: $why"; priority = 'high'; tags = 'raising_hand'; click = $itemUrl } }
+    }
+    try {
+      $row = @(Read-Registry $registryPath) | Where-Object { $_.Identifier -eq $proj.identifier } | Select-Object -First 1
+      if (-not $row -or $row.Repos.Count -ne 1) { return & $needsYou "$($proj.identifier) has no single repo in the registry" 'done' }
+      $prs = @(Get-All "/projects/$($proj.id)/issues/$($item.id)/links/" | ForEach-Object { "$($_.url)".TrimEnd('/') } |
+               Where-Object { $_ -match '^https://github\.com/[^/]+/[^/]+/pull/\d+$' } | Select-Object -Unique)
+      if ($prs.Count -eq 0) { return & $needsYou 'no pull request is linked on the item' 'done' }
+      if ($prs.Count -gt 1) { return & $needsYou "several pull requests are linked ($($prs -join ', ')): remove all but one" 'done' }
+      $prUrl = $prs[0]
+      $prRepo = ([regex]::Match($prUrl, 'github\.com/([^/]+/[^/]+)/pull/')).Groups[1].Value
+      if ($prRepo -ine $row.Repos[0]) { return & $needsYou "the linked PR is in $prRepo, but $($row.System)'s repo is $($row.Repos[0])" 'done' }
+      $ghToken = Get-Secret 'github-token' 'gh auth token'
+      if (-not $ghToken) { throw "no GitHub token: put one in $ConfigDir\github-token or sign in with gh" }
+
+      # Exit 5 conflicts, 6 checks failing or still running, 7 closed unmerged.
+      $m = Invoke-Agent 'merge' @() @{ GH_TOKEN = $ghToken; PR = $prUrl; REPO = $prRepo } @'
+set -e
+info=$(gh pr view "$PR" --json state,mergeable,headRefName,statusCheckRollup)
+state=$(jq -r .state <<<"$info")
+branch=$(jq -r .headRefName <<<"$info")
+if [ "$state" = CLOSED ]; then echo "the PR was closed without merging"; exit 7; fi
+if [ "$state" = OPEN ]; then
+  if [ "$(jq -r .mergeable <<<"$info")" = CONFLICTING ]; then echo "the PR has conflicts with its base branch"; exit 5; fi
+  bad=$(jq '[.statusCheckRollup[]? | (.conclusion // .state // "") | select(test("FAILURE|ERROR|CANCELLED|TIMED_OUT|ACTION_REQUIRED|STARTUP_FAILURE"))] | length' <<<"$info")
+  if [ "$bad" -gt 0 ]; then echo "$bad check(s) failed on the PR"; exit 6; fi
+  running=$(jq '[.statusCheckRollup[]? | select((.status // "COMPLETED") != "COMPLETED" or (.state // "") == "PENDING" or (.state // "") == "EXPECTED")] | length' <<<"$info")
+  if [ "$running" -gt 0 ]; then echo "$running check(s) still running: move it to Merge again when they finish"; exit 6; fi
+  gh pr merge "$PR" --squash
+  echo "merged"
+else
+  echo "already merged"
+fi
+case "$branch" in
+  loop/*) if gh api -X DELETE "repos/$REPO/git/refs/heads/$branch" >/dev/null 2>&1; then echo "deleted branch $branch"; else echo "branch $branch was already gone"; fi ;;
+esac
+'@
+      $out = "$($m.Out)".Trim()
+      if ($m.Code -in 5, 6, 7) { return & $needsYou (($out -split "`n")[-1].Trim()) 'done' }
+      if ($m.Code -ne 0) { throw "merge failed (exit $($m.Code)): $out" }
+
+      $how = if ($out -match 'already merged') { 'was already merged' } else { 'merged (squash)' }
+      $br = if ($out -match 'deleted branch (\S+)') { "; deleted branch $($Matches[1])" } else { '' }
+      Set-ItemState $proj $item 'Done'
+      Add-ItemComment $proj $item "vault-loop: $prUrl $how$br."
+      Update-TicketNote $item @{ status = 'done' } "merged ${key}: [$prUrl]($prUrl)" $null
+      return @{ status = 'done'; detail = "${key}: $prUrl $how$br"
+                alert = @{ title = "Merged: $key"; msg = "$($item.name)"; priority = 'default'; tags = 'tada'; click = $prUrl } }
+    } catch {
+      $err = "$($_.Exception.Message)"
+      if ($err.Length -gt 1500) { $err = $err.Substring(0, 1500) + '...' }
+      return & $needsYou $err 'failed'
+    }
+  }
+
+  function Invoke-Coding($job) {
+    $f = Find-PlaneItem "$($job.ref)"
+    if (-not $f) { return @{ status = 'done'; detail = "Plane item $($job.ref) not found (deleted?)" } }
+    # n8n queues a plane-item job when Plane's event had no state name: it may be a merge.
+    if ($f.state -eq 'Merge') { return Invoke-Merge $job }
+    $proj = $f.proj; $item = $f.item; $key = $f.key; $itemUrl = $f.url; $stateName = $f.state
     if ($stateName -ne 'Approved') { return @{ status = 'done'; detail = "${key} is '$stateName', not Approved: skipped" } }
 
     $row = @(Read-Registry $registryPath) | Where-Object { $_.Identifier -eq $proj.identifier } | Select-Object -First 1
@@ -659,10 +739,10 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
 
       Invoke-Plane POST "/projects/$($proj.id)/issues/$($item.id)/links/" @{ title = "Pull request"; url = $prUrl } | Out-Null
       Set-ItemState $proj $item 'In review'
-      Add-ItemComment $proj $item "vault-loop opened a pull request: $prUrl (Claude Code session $sid). Review and merge it on GitHub."
-      Update-TicketNote $item @{ status = 'in-review' } "PR for ${key}: [$prUrl]($prUrl) - review and merge it (session ``$sid``)" $prUrl
+      Add-ItemComment $proj $item "vault-loop opened a pull request: $prUrl (Claude Code session $sid). Review it, then move this item to Merge (or merge it on GitHub)."
+      Update-TicketNote $item @{ status = 'in-review' } "PR for ${key}: [$prUrl]($prUrl) - review it, then move $key to Merge (session ``$sid``)" $prUrl
       return @{ status = 'done'; detail = "${key}: PR $prUrl (session $sid)"; outcome = 'pr'; claude = $cj
-                alert = @{ title = "PR ready: $key"; msg = "$($item.name) - review and merge it"; priority = 'default'; tags = 'white_check_mark'; click = $prUrl } }
+                alert = @{ title = "PR ready: $key"; msg = "$($item.name) - review it, then move it to Merge"; priority = 'default'; tags = 'white_check_mark'; click = $prUrl } }
     } catch {
       # A step failed after the item went to Agent working (clone, push, PR...):
       # hand it back to you instead of leaving it there.
@@ -694,7 +774,8 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
     # At most one coding job per run, and none while capped or paused: those
     # stay queued, and the other kinds still go through.
     $block = if ($codedThisRun) { 'one coding job per run' } else { Get-CodingBlock }
-    $next = if ($block) { Invoke-Queue 'next' @{ kinds = @('triage', 'scan') } } else { Invoke-Queue 'next' @{} }
+    # Merges use no Claude, so they go through while coding is capped or paused.
+    $next = if ($block) { Invoke-Queue 'next' @{ kinds = @('triage', 'scan', 'plane-merge') } } else { Invoke-Queue 'next' @{} }
     $job = $next.job
     if (-not $job) {
       if ($block -and -not $codedThisRun) { Write-Host "Coding jobs wait: $block." }   # not logged: it would repeat every 2 minutes
@@ -708,6 +789,7 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
         'triage'     { Invoke-Triage $job.ref }
         'scan'       { Invoke-Scan }
         'plane-item' { $codedThisRun = $true; Invoke-Coding $job }
+        'plane-merge' { Invoke-Merge $job }
         default      { @{ status = 'failed'; detail = "unknown job kind '$($job.kind)'" } }
       }
     } catch {
