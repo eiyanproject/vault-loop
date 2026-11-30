@@ -40,6 +40,11 @@ to the internet.
 | `GET http://192.168.0.36:8384/rest/events` | n8n → Syncthing (every minute) | header `X-API-Key` | Which notes CT 107 received, and when the folder is idle |
 | `http://<loop-ip>:5678/api/v1/...` | `n8n/setup-n8n.sh` → n8n | header `X-N8N-API-KEY` | Creates the queue table, credentials and workflow |
 
+Phase 5 (`docs/PHASE5.md`) adds only `jobs/peek` and the **Plan now** choice on
+the Run now form; it adds no new secret. Until `setup-n8n.sh` is re-run on CT 110,
+`jobs/peek` does not exist and the worker's dispatcher starts nothing (it logs an
+error each run).
+
 GitHub is **polled**, never a webhook: GitHub's servers can't reach the LAN.
 
 ## Keys, tokens and secrets

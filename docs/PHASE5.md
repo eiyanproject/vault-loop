@@ -1,0 +1,272 @@
+# Phase 5: new systems with a roadmap, and the daily planner
+
+Two features, built and tested together (design:
+`docs/superpowers/specs/2026-11-30-p5-builds-and-planner-design.md`).
+
+1. **Builds.** An idea note for a system that does not exist yet becomes a Plane
+   project with a roadmap, a repo, and a chain of work items coded one PR at a
+   time.
+2. **The planner.** Once a day Claude ranks all open work, dates it on Plane's
+   timeline, and the worker starts the top items by itself, within the daily cap.
+
+Nothing here deploys anything, and nothing here merges without you, except a
+build you approved with `auto-merge` (below). Everything is in `pc/worker.ps1`
+and the files it loads: `pc/builds.ps1` (builds), `pc/planner.ps1` (planner and
+dispatcher), `pc/standards.ps1` (the standards vault).
+
+## Starting a build
+
+Write an idea note in the inbox vault (`docs/PHASE1.md`):
+
+- `type: idea`, `systems:` naming **one** system that is **not** in the registry
+- `status: ready`
+- optional: `plan: <folder>` (a plan vault next to the inbox vault; its
+  `Roadmap.md` is read first), `repo: owner/name` (else the loop's GitHub owner
+  plus the system id), `visibility: public` or `private` (else private)
+
+Triage queues a **plan** run instead of setting the note back to `idea`. It is a
+coding job: the daily cap, a usage-limit pause and one per run apply, and a
+plan that has to wait leaves the note `ready` so the next scan retries it.
+
+| Step | Holds | Does |
+|---|---|---|
+| **plan** | Claude token only, no GitHub or Plane token | reads the idea note, the plan vault and the standards vault (read-only), writes `roadmap.json` |
+| the worker | the bot's Plane token | checks `roadmap.json`, then creates the project, its states and labels, one Module per phase, the items in **Proposed** in order, the **Build plan** item, one item per decision (in **Needs you**), the **Deploy + Release gate** item (in **Needs you**), and a registry row |
+
+The note becomes `queued` with `plane: [<key>]` (the Build plan item), and the
+phone gets **Plan ready: `<name>`**. A roadmap is refused (note back to `open`,
+the reason in its `## Loop` line) if it has no modules, more than 60 items, a bad
+identifier or repo, or an identifier Plane already uses. An idea that names no
+system, or several unknown ones, is **Needs you**: no system id, no build.
+
+**If loop-bot cannot create projects (HTTP 403):** the note goes to `open` and
+says so. In Plane, make loop-bot a workspace **Admin** (*Workspace settings →
+Members*), then set the note `ready` again. Do not run `setup-plane` for it: a
+registry row would turn the retry into an ordinary item.
+
+**If Plane fails part-way** while the plan is being created, nothing is rolled
+back. The note goes to `open` with "creating `<ID>` in Plane failed part-way;
+clean up project `<ID>` by hand, then set ready", and the phone gets **Plan
+failed**. Delete the half-made project in Plane, then set the note `ready`.
+
+## Approving a build
+
+Review the Build plan item (its description lists the repo, the order and what
+the roadmap does not cover). Answer the decision items (below). Then move the
+**Build plan to Approved**.
+
+- Comment `auto-merge` on the Build plan (as yourself, not the bot) to let every
+  PR of this build merge itself once its checks pass. The comment is read again
+  at every step, so deleting it turns auto-merge off.
+- The worker creates the repo (GitHub token, no Claude), marks the registry row
+  real, moves the Build plan to **In review**, comments the repo link and sends
+  **Build started**. If the repo already exists and this build did not create it,
+  nothing is created: the Build plan goes to **Needs you** (pick another name or
+  delete the old repo; a build never starts on top of existing code).
+
+## The chain
+
+The dispatcher (every worker run, no AI) starts a build's **next item**: the first
+item in its Modules that is not Done. It starts only when
+
+- the Build plan is Approved or In review, and **no item of the build is in Needs
+  you** (answered or not-yet-blocking decision items excepted)
+- every decision item that blocks its Module is Done
+- the previous item is Done (merged)
+
+It does not wait for the planner: a build approved at 10:00 starts the same day
+and moves as fast as the cap allows. A build's next item takes the **Build plan's
+priority** (Medium unless you change it in Plane): it goes after every candidate
+of higher priority and before lower, so errors and urgent or core work go first.
+Raise the Build plan to High to keep pace with core work. Items with no Module
+(scope creep, later triage) are not part of the chain: they wait in Proposed
+until you add them to a Module.
+
+Each build item's run gets exactly that item, its Module's goal, the build's
+summary and every answered decision. Anything else it thinks is needed goes in
+`proposed.json`, and the worker creates those as **Proposed** items afterwards.
+
+**Auto-merge.** When an auto-merge build item's PR opens, the worker moves it to
+**Merge** itself. Checks still running keep it in Merge and the merge is retried
+on later runs for at most `autoMergeWaitSeconds` (7200); failed checks,
+conflicts, a closed PR or the wait running out go to **Needs you**, which stops
+the build. Your own moves to Merge are unchanged: running checks go to Needs you.
+
+**When it ends.** Every Module item is Done and the **Deploy + Release gate** item
+is Done. That item is created in **Needs you** with the gate's checklist and is
+never coded: you deploy, tick the gate, move it to Done. Then the Build plan goes
+to Done, the note to `done`, and the phone gets **Build finished**. Once the
+Build plan is Done, the project is an **ordinary system** to the planner: later
+requests take the normal change route, and its errors auto-start per
+`autoStart`.
+
+## Decision items
+
+Open questions in the roadmap become items with the `decision` label, in
+**Needs you**. Answer in a **comment**, then move the item to **Approved** (or
+**Done**; both work). The worker moves an Approved decision to Done, and your
+latest comment goes into the prompt of every later item of that build. A
+decision names the Module it blocks; that Module waits until it is Done. Decision
+items and the Gate sit in Needs you by design, so they do not stop the chain.
+
+## Standards: requirements and checklists
+
+`-Standards '<vault>'` on the worker install sets the `standards` folder in
+`config.json`: your **Requirements Checklist** vault, mounted **read-only** at
+`/standards` in the plan, code and planner containers. It holds `Requirements.md`,
+`Systems/<system>.md` (that system's last graded check) and **every note tagged
+`checklist`**: inline (`tags: [checklist]`), a block list, or a scalar. Add a
+checklist by tagging a note; nothing else to configure. Without `standards`, the
+runs still work and the prompts say none is configured.
+
+- The plan step works out which requirements apply to the new system; each item
+  lists the IDs it meets (`Requirements: OBS-01, REL-03`), and the Build plan
+  lists what the roadmap does **not** cover.
+- Every coding run (build items and ordinary changes) gets the item's
+  requirement text, the system's last check and the checklist files, and must
+  put a **Requirements** section in its PR summary.
+- Code cannot deliver what needs a deployment (backups and a tested restore,
+  monitoring, the hostname). The build prepares them in its repo; a change another
+  system needs becomes a normal item in **that** system's project. The Gate item
+  is where you confirm the rest.
+- Re-running the `/req-check` grading is not done here; the loop only reads the
+  reports.
+
+## The planner and `autoStart`
+
+**Planner.** On the first worker run at or after `planHour` (6, local time) with
+no plan yet today, the worker runs one Claude container (Claude token only) over
+a snapshot of every open item, and writes `plan.json`: an order, a `start` flag
+and a reason per item. It then, with the bot's token, sets `start_date` and
+`target_date` on the ranked items (3 a day) so Plane's timeline shows the
+forecast, saves the order to `~\.vault-loop\plan.json`, and sends **Today's
+plan**. It counts against no cap and waits only for a usage-limit pause. The Run
+now form's **Plan now** queues it on demand. If it fails, yesterday's order stays
+in use, **Planner failed** is sent once, and it is not retried the same day
+(`lastPlanFailDay`); **Plan now** retries.
+
+**Dispatcher.** After the jobs of every run, with no AI, the worker:
+
+1. retries auto-merges whose checks were still running (`pendingMerges`)
+2. finishes builds whose items and Gate are all Done
+3. remembers items in **Needs you** (`stopped`)
+4. starts **at most one** item, only if the daily cap has room, no coding job is
+   queued or running, and the item it started last has already been taken (so a
+   lost webhook cannot pile up starts)
+
+It moves the item to **Approved** with the label `planner` and a comment "started
+by the planner: `<reason>`"; Plane's webhook queues the job. The candidates are
+`plan.json`'s `start: true` items in the planner's order plus each build's next
+item. An item is startable only if all of these hold:
+
+- it is in **Proposed**, and not a Build plan, decision or Gate item
+- it is not in `stopped`, and not in Needs you
+- its project is not a build whose Build plan is still open (those items come
+  only from the chain)
+- `autoStart` allows it
+
+Your own approvals are never pushed back: the dispatcher adds only when the queue
+has no coding job.
+
+**`autoStart`** (in `config.json`) lists the kinds that may start by themselves.
+Default `["error", "urgent", "core", "build"]`. An incident is `error`; otherwise
+the item's priority decides (urgent → `urgent`, high → `core`, medium → `should`,
+low → `nice`); `build` means a build's next item. Add `should` or `nice` to widen
+it, or set `[]` for the planner to rank and date but never start anything.
+
+## Stopping
+
+- **An item:** move it to **Needs you**. It is never started again until you
+  move it back to Proposed, Approved or Done.
+- **A running item:** the worker checks the item's state every `stopPollSeconds`
+  (60) during the code step. If it is Needs you, it stops the container,
+  discards the branch, comments "stopped by you", sets the note back to `queued`
+  and sends **Stopped: `<item>`**. The cap count for it stays used.
+- **A build:** any item of it in Needs you stops the chain.
+- **Everything:** disable the scheduled task.
+
+## Config, state and files (`~\.vault-loop\`)
+
+`config.json` keys added here (all optional, edit by hand; `standards` is set
+by the install):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `standards` | none | the requirements vault folder (`worker -Install ... -Standards '<vault>'`) |
+| `autoStart` | `error, urgent, core, build` | kinds the dispatcher may start |
+| `planHour` | 6 | local hour from which today's plan is made |
+| `maxCodingPerDay` | 3 | coding starts a day; plans of new systems and dispatcher starts count |
+| `stopPollSeconds` | 60 | how often a running item's state is checked |
+| `autoMergeWaitSeconds` | 7200 | how long an auto-merge waits for running checks |
+
+`state.json` keys added here (the worker's own; do not edit unless stuck):
+
+| Key | Meaning |
+|---|---|
+| `stopped` | ids of items in Needs you that the loop must not start |
+| `pendingMerges` | item id → when an auto-merge first found checks running |
+| `lastPlanDay` / `lastPlanFailDay` | the day the planner last succeeded / failed |
+| `lastDispatch` | the item the dispatcher started last |
+
+`plan.json` is today's order from the planner. Plan and planner runs keep their
+prompt, Claude output and result under `sessions\plan-...` and `sessions\plan-day-...`
+for 30 days.
+
+## Merge exit codes
+
+The merge container's exit codes (also in `docs/PHASE4.md`):
+
+| Code | Meaning | Result |
+|---|---|---|
+| 0 | merged, or already merged | Done |
+| 5 | conflicts with the base branch | Needs you |
+| 6 | a check failed | Needs you |
+| 7 | the PR was closed without merging | Needs you |
+| 8 | checks still running | Needs you; for an auto-merge, stays in Merge and is retried |
+
+## Alerts
+
+New, on top of `docs/PHASE4.md`'s:
+
+| When | Title | Priority |
+|---|---|---|
+| A roadmap was created | Plan ready: `<name>` | default |
+| Creating a roadmap failed part-way | Plan failed: `<note>` | high |
+| The Build plan was approved and the repo made | Build started: `<name>` | default |
+| The daily plan is ready | Today's plan | default |
+| The planner failed (once a day) | Planner failed | default |
+| You stopped a running item | Stopped: `<item>` | default |
+| A build's last item and Gate are Done | Build finished: `<name>` | default |
+
+## Setup and rollout
+
+The branch is not in use until it is merged to `main`. Then, in order:
+
+1. `git pull` on the PC (not needed before the branch is merged to main).
+2. **Labels:** `setup-plane.ps1 -Apply` with **your own** Plane token (as in
+   `docs/PHASE1.md`): adds `build-plan`, `decision` and `planner` to every
+   project. New build projects get them from the worker.
+3. **Worker:** `worker.ps1 -Install ... -Standards '<requirements vault>' -Apply`
+   (the other parameters as before; tokens are kept).
+4. **n8n:** re-run `setup-n8n.sh` on CT 110 with `SYNCTHING_FOLDER` set to the
+   vault's folder ID. It imports the workflow with `jobs/peek`, `plan-day` and
+   **Plan now**. Until then nothing starts by itself: the dispatcher needs
+   `jobs/peek`, and each worker run logs an error saying so. Everything else
+   works.
+5. In Plane, make **loop-bot a workspace Admin** so it can create build
+   projects.
+6. **Live test:** the News Bulletin idea note as the first build.
+
+## Tested
+
+`pwsh -File test\builds.tests.ps1` (the plan step, creating the project,
+approving, the chain, decisions, proposed items, the Gate, completing a build)
+and `test\planner.tests.ps1` (the plan-day run, dating, the dispatcher: cap,
+`autoStart`, Needs you memory, fail-closed on unreadable projects), plus
+`test\coding.tests.ps1` (stopping, auto-merge, standards in the prompts, keys
+split per step), all against `test\fake-plane.py`, `test\fake-n8n.py` and
+`test\fake-docker.ps1`. `test/run-n8n.sh` and `test/run-scripts.sh` cover the
+workflow's `jobs/peek` and `plan-day`. **Not covered:** a real Claude plan or
+planner run, a real `gh repo create`, Plane's real project, module and date
+endpoints (checked against Plane 1.5.0's code only), and a real auto-merge. The
+News Bulletin build is that test.

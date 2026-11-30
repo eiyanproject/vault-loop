@@ -34,8 +34,8 @@ Invariants:
   are `__PLACEHOLDERS__` filled in by `n8n/setup-n8n.sh`.
 
 Tests (Docker only): `bash test/run-scripts.sh` and `bash test/run-n8n.sh`.
-PC helpers: `pwsh -File test/pc.tests.ps1`, `test/worker.tests.ps1` and
-`test/coding.tests.ps1` (they need `python` on PATH and run against
+PC helpers: `pwsh -File test/pc.tests.ps1`, `test/worker.tests.ps1`,
+`test/coding.tests.ps1`, `test/builds.tests.ps1` and `test/planner.tests.ps1` (they need `python` on PATH and run against
 `test/fake-plane.py`, `test/fake-n8n.py` and `test/fake-docker.ps1`, never a
 real Plane, queue, container, Claude or scheduled task).
 
@@ -44,9 +44,16 @@ real Plane, queue, container, Claude or scheduled task).
   Claude. Secrets go into containers as `-e NAME` valued from the environment,
   never on a command line.
 - The loop merges only a PR linked on a Plane item that the owner moved to
-  **Merge**, and only in that system's registry repo. The worker re-reads the
-  item's state from Plane's API before merging, so a forged webhook can't merge.
-  Claude never merges.
+  **Merge**, or an item of a build whose approved Build plan carries a non-bot
+  `auto-merge` comment (the worker moves it to Merge itself), and only in that
+  system's registry repo. The worker re-reads the item's state from Plane's API
+  before merging, so a forged webhook can't merge. Claude never merges.
+- Phase 5 (`docs/PHASE5.md`): the planner and the dispatcher start only what
+  `autoStart` allows and never an item in `state.stopped` or in Needs you; a
+  start is a move to Approved, never coding itself. The plan and planner steps
+  hold the Claude token and **no GitHub or Plane token**: they read a snapshot
+  and write a JSON file, which the worker applies. The standards vault is
+  mounted read-only.
 
 ## Observability
 

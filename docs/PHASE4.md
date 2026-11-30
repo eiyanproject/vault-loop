@@ -2,7 +2,9 @@
 
 When you move a Plane work item to **Approved**, the PC worker has Claude Code
 make the change in that system's repo and opens a pull request. It merges only
-when you move the item to **Merge** after reviewing it; you deploy.
+when you move the item to **Merge** after reviewing it; you deploy. Phase 5
+(`docs/PHASE5.md`) adds new systems built from a roadmap, a build's optional
+`auto-merge`, and a daily planner that can start items by itself.
 
 ## How a coding job runs
 
@@ -55,10 +57,13 @@ the daily cap or a usage-limit pause.
 |---|---|---|
 | Merged (or you had already merged it on GitHub) | **Done**, note done | done |
 | Conflicts, failed or running checks, PR closed | **Needs you**, reason as a comment | done |
+| Auto-merge of a build item, checks still running | stays in **Merge**, retried later (`docs/PHASE5.md`) | done |
 | No PR linked, several, or one outside the system's repo | **Needs you**, nothing merged | done |
 | The merge step fails (GitHub error) | **Needs you**, error as a comment | failed |
 | Item not in Merge any more | unchanged | done, skipped |
 
+The merge container's exit codes: 0 merged (or already merged), 5 conflicts,
+6 a check failed, 7 the PR was closed without merging, 8 checks still running.
 From **Needs you**, fix the cause and move the item to **Merge** again. Merging
 on GitHub yourself still works: move the item to Done afterwards, or to Merge,
 which notices it is merged and only tidies up.

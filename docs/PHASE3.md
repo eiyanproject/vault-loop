@@ -18,7 +18,7 @@ stays running between runs, and only one run happens at a time.
 |---|---|
 | `triage <note>` | Unless the note's frontmatter says `status: ready`, nothing (reported "not ready"). A ready note becomes **one Plane work item per system** in `systems:`, in state **Proposed**, made by the bot account. The note gets `status: queued`, `plane: [ALP-1, ...]` and a line under `## Loop` linking the items |
 | `triage`, no system | `systems:` empty, or a name missing from the registry: nothing is created. The note's `## Loop` says "needs you: ..." and its status goes back to `open` |
-| `triage`, new system | A `type: idea` note for a system the registry doesn't have: status back to `idea`, "waits for Phase 5 (roadmaps)" |
+| `triage`, new system | A `type: idea` note for a system the registry doesn't have: a plan run (`docs/PHASE5.md`) turns it into a Plane project with a roadmap |
 | `scan` | Triage every `ready` note in the ticket folders |
 | `plane-item` | An item moved to Approved. Coding is Phase 4: reported **failed** for now. Retry it from Run now once Phase 4 exists |
 
