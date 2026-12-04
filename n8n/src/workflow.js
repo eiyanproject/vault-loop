@@ -274,8 +274,12 @@ for (const e of events) {
 if (!idle) return [];
 // Only the inbox vault's ticket folders can hold work (docs/PHASE1.md section 2).
 // Edits anywhere else - discussions, plans, fixes, the hub - queue nothing.
+// A ticket folder's own index note (e.g. Improvements/Improvements.md) lists the
+// tickets and is never one itself. Only the top level: a note named after a
+// subfolder (Wishlist/News/News.md) may be a real ticket.
 const LOOP_FOLDERS = ['Errors/', 'Improvements/', 'Housekeeping/', 'Wishlist/'];
-const notes = Object.keys(s.pending).filter((p) => LOOP_FOLDERS.some((f) => p.startsWith(f)));
+const isIndex = (p) => LOOP_FOLDERS.some((f) => p.toLowerCase() === (f + f.slice(0, -1) + '.md').toLowerCase());
+const notes = Object.keys(s.pending).filter((p) => LOOP_FOLDERS.some((f) => p.startsWith(f)) && !isIndex(p));
 s.pending = {};
 return notes.map((ref) => ({ json: { kind: 'triage', source: 'syncthing', ref, detail: 'synced to CT 107' } }));
 `, [860, 880]);

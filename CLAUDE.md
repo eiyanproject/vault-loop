@@ -33,7 +33,8 @@ Invariants:
   Values that differ per install (credential IDs, Syncthing address and folder)
   are `__PLACEHOLDERS__` filled in by `n8n/setup-n8n.sh`.
 
-Tests (Docker only): `bash test/run-scripts.sh` and `bash test/run-n8n.sh`.
+Tests (Docker only): `bash test/run-scripts.sh` and `bash test/run-n8n.sh` (also
+unit-tests the workflow's Syncthing filter, `test/scripts/syncthing-filter.test.js`).
 PC helpers: `pwsh -File test/pc.tests.ps1`, `test/worker.tests.ps1`,
 `test/coding.tests.ps1`, `test/builds.tests.ps1` and `test/planner.tests.ps1` (they need `python` on PATH and run against
 `test/fake-plane.py`, `test/fake-n8n.py` and `test/fake-docker.ps1`, never a

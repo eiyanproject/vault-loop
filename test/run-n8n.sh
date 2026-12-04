@@ -15,6 +15,9 @@ cleanup() { docker rm -f "$N8N" >/dev/null 2>&1 || true; docker network rm "$NET
 # remove it afterwards with: docker rm -f <name printed below>
 if [ -n "${KEEP:-}" ]; then echo "keeping $N8N on :15679"; PUBLISH=(-p 127.0.0.1:15679:5678); else trap cleanup EXIT; PUBLISH=(); fi
 
+# The Syncthing filter, as a unit test of the built workflow's code node.
+MSYS_NO_PATHCONV=1 docker run --rm --entrypoint node -v "$ROOT:/src:ro" "docker.n8n.io/n8nio/n8n:${PIN}"   /src/test/scripts/syncthing-filter.test.js /src/n8n/workflows/vault-loop.json
+
 docker network create "$NET" >/dev/null
 docker run -d --name "$N8N" --network "$NET" "${PUBLISH[@]}" \
   -e N8N_DIAGNOSTICS_ENABLED=false -e N8N_SECURE_COOKIE=false -e N8N_PERSONALIZATION_ENABLED=false \

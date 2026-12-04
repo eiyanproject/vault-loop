@@ -69,7 +69,7 @@ rather than editing the workflow: setup overwrites the workflow each time.
 
 - Move a Plane work item to **Approved** → a `plane-item` row appears in
   *n8n → Overview → Data tables → loop_jobs*.
-- Change a note in the inbox vault's `Improvements/` (or another ticket folder) on the phone → within a minute or two, a `triage` row for it. A change in `Discussions/` gives none.
+- Change a note in the inbox vault's `Improvements/` (or another ticket folder) on the phone → within a minute or two, a `triage` row for it. A change in `Discussions/`, or in a ticket folder's own index note (`Improvements/Improvements.md`), gives none.
 - Open the Run now form and pick *Scan for ready notes* → a `scan` row.
 - Each trigger fires once per event: the same note synced twice while its job
   is still queued gives one row.
