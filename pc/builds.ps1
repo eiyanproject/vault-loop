@@ -79,9 +79,19 @@ function Invoke-PlanBuild([string]$ref, $note, [string]$full) {
     if (-not (Test-Path -LiteralPath $planDir -PathType Container)) { return & $needsYou "plan folder $planName not found" }
   }
 
+  # A plan whose Plane part stopped part-way is saved; setting the note ready again
+  # continues it with the same roadmap: no second Claude run, no cap.
+  $resumePath = Join-Path $ConfigDir "builds\$system.json"
+  $saved = if (Test-Path -LiteralPath $resumePath) { try { Get-Content -Raw -LiteralPath $resumePath | ConvertFrom-Json } catch { $null } } else { $null }
+  if ($saved -and "$($saved.ref)" -eq $ref -and $saved.roadmap) {
+    $standards = if ($cfg.standards -and (Test-Path -LiteralPath $cfg.standards -PathType Container)) { $cfg.standards } else { $null }
+    Log "  ${ref}: continuing the saved plan for $system in Plane"
+    return New-BuildInPlane $ref $note $full $system $planName $saved.roadmap "$($saved.session)" $null $resumePath $standards $needsYou
+  }
+
   # A plan is a coding job: the daily cap, a usage-limit pause and one per run apply.
   # Waiting leaves the note ready, so the next scan tries again.
-  $block = if ($script:codedThisRun) { 'one coding job per run' } else { Get-CodingBlock }
+  $block =if ($script:codedThisRun) { 'one coding job per run' } else { Get-CodingBlock }
   if ($block) { return @{ status = 'done'; detail = "${ref}: new system plan waits: $block" } }
   $claudeToken = Get-Secret 'claude-token' $null
   if (-not $claudeToken) { throw "no claude-token in $ConfigDir - run worker.ps1 -Install ... -Apply (it asks for it)" }
@@ -197,115 +207,175 @@ exit 0
     $why = Test-Roadmap $rm
     if ($why) { return & $needsYou "the roadmap is not usable: $why (session $sid)" }
 
-    # --- create it in Plane: everything was checked above; a failure from here on is
-    # reported, not rolled back: the note goes to open for you to clean up.
-    $ident = "$($rm.identifier)"
-    try {
+    # --- create it in Plane. The roadmap is saved first: if Plane stops part-way, what
+    # exists is kept and setting the note ready again continues from there.
+    New-Item -ItemType Directory -Force -Path (Split-Path $resumePath) | Out-Null
+    Write-Utf8 $resumePath (@{ ref = $ref; session = $sid; roadmap = $rm; projectId = $null } | ConvertTo-Json -Depth 12)
+    return New-BuildInPlane $ref $note $full $system $planName $rm $sid $cj $resumePath $standards $needsYou
+  } finally {
+    foreach ($fn in 'prompt.md', 'claude.json', 'roadmap.json', 'result.md') { $p = Join-Path $jobDir $fn; if (Test-Path $p) { Copy-Item $p $sessDir -Force } }
+    Remove-Item -Recurse -Force $jobDir -ErrorAction SilentlyContinue
+  }
+}
+
+# Creates a checked roadmap in Plane: the project, Modules, items, Build plan, decisions
+# and the Deploy + Release gate. Every step first looks for what an earlier, stopped
+# attempt made (items by external id, Modules by name, links by membership), so running
+# it again continues where it stopped and never duplicates. $resumePath holds the saved
+# roadmap and, once made, the project id; it is removed when everything exists.
+function New-BuildInPlane([string]$ref, $note, [string]$full, [string]$system, [string]$planName, $rm, [string]$sid, $cj,
+                          [string]$resumePath, $standards, [scriptblock]$needsYou) {
+  $base = [System.IO.Path]::GetFileNameWithoutExtension($ref)
+  $ident = "$($rm.identifier)"
+  $saved = try { Get-Content -Raw -LiteralPath $resumePath | ConvertFrom-Json } catch { $null }
+  $pid_ = if ($saved) { "$($saved.projectId)" } else { '' }
+  $at = 'creating the project'
+  try {
+    $proj = if ($pid_) { @(Get-All '/projects/') | Where-Object { "$($_.id)" -eq $pid_ } | Select-Object -First 1 } else { $null }
+    if (-not $proj) {
       $projName = (("$($rm.name)" -replace '[&+,:;$^}{*=?@#|''<>.()%!\-]', ' ') -replace '\s+', ' ').Trim()
       $proj = Invoke-Plane POST '/projects/' @{ name = $projName; identifier = $ident } -Allow 403, 409
       if ($proj.PSObject.Properties.Name -contains 'HttpAllowed') {
-        if ($proj.HttpAllowed -eq 409) { return & $needsYou "identifier $ident was taken in Plane meanwhile" }
+        if ($proj.HttpAllowed -eq 409) {
+          # Not ours: the saved roadmap can't be used; a fresh plan picks another identifier.
+          Remove-Item -LiteralPath $resumePath -Force -ErrorAction SilentlyContinue
+          return & $needsYou "identifier $ident was taken in Plane meanwhile"
+        }
         # Not setup-plane.ps1: a registry row would make the retry a normal item, not a roadmap.
         $bot = try { "$((Get-Me).display_name)" } catch { '' }
         if (-not $bot) { $bot = 'the bot account' }
         return & $needsYou ("Plane refused to create project $ident (HTTP 403): make $bot a workspace Admin in Plane " +
-          "(Workspace settings -> Members), then set this note back to ready")
+          "(Workspace settings -> Members), then set this note back to ready - it continues with the same plan, no new Claude run")
       }
-      $script:projects = $null
-      $pid_ = $proj.id
-      # Plane makes the creator a project member; make sure, since only members may add items.
-      $me = Get-Me
-      if (-not (@(Get-All "/projects/$pid_/project-members/") | Where-Object { $_.id -eq $me.id })) {
-        Invoke-Plane POST "/projects/$pid_/project-members/" @{ member = $me.id; role = 15 } | Out-Null
+      $pid_ = "$($proj.id)"
+      Write-Utf8 $resumePath (@{ ref = $ref; session = $sid; roadmap = $rm; projectId = $pid_ } | ConvertTo-Json -Depth 12)
+    }
+    $script:projects = $null
+    $at = 'setting up the project'
+    # Plane makes the creator a project member; make sure, since only members may add items.
+    $me = Get-Me
+    if (-not (@(Get-All "/projects/$pid_/project-members/") | Where-Object { $_.id -eq $me.id })) {
+      Invoke-Plane POST "/projects/$pid_/project-members/" @{ member = $me.id; role = 15 } | Out-Null
+    }
+    Initialize-LoopProject $pid_ | Out-Null
+    $states = @{}; foreach ($x in @(Get-All "/projects/$pid_/states/")) { $states[$x.name] = $x.id }
+    $labels = @{}; foreach ($x in @(Get-All "/projects/$pid_/labels/")) { $labels[$x.name] = $x.id }
+    $url = { param($seq) "$($cfg.planeWebUrl)/$($cfg.workspace)/browse/$ident-$seq/" }
+    # What an earlier attempt made: items by external id, Modules by name.
+    $have = @{}
+    foreach ($x in @(Get-All "/projects/$pid_/issues/")) {
+      if ($x.external_source -and $x.external_id) { $have["$($x.external_source)|$($x.external_id)"] = $x }
+    }
+    $haveMods = @{}; foreach ($x in @(Get-All "/projects/$pid_/modules/")) { if (-not $haveMods.ContainsKey("$($x.name)")) { $haveMods["$($x.name)"] = $x } }
+    $made = 0
+    # Build items carry source vault-loop-build, so nothing reads them as linked to a ticket note.
+    $item = {
+      param([string]$src, [string]$ext, [string]$name, [string]$html, [string]$state, [string[]]$labelNames, [string]$priority)
+      $old = $have["$src|$ext"]
+      if ($old) { return $old }
+      $b = @{ name = $name; description_html = $html; state = $states[$state]; labels = @($labelNames | ForEach-Object { $labels[$_] } | Where-Object { $_ })
+              priority = $(if ($priority) { $priority } else { 'none' }); external_source = $src; external_id = $ext }
+      $r = Invoke-Plane POST "/projects/$pid_/issues/" $b
+      $have["$src|$ext"] = $r; $script:madeNow++
+      return $r
+    }
+    $link = {
+      param($modId, [string[]]$ids)
+      $in = @(Get-All "/projects/$pid_/modules/$modId/module-issues/" | ForEach-Object { "$($_.id)" })
+      $add = @($ids | Where-Object { $in -notcontains $_ })
+      if ($add.Count) { Invoke-Plane POST "/projects/$pid_/modules/$modId/module-issues/" @{ issues = $add } | Out-Null }
+    }
+    $h = { param([string]$t) ConvertTo-Html $t }
+    $script:madeNow = 0
+
+    # The Build plan first, so it is <IDENT>-1; its full description once the rest exists.
+    $at = 'adding the Build plan'
+    $bp = & $item 'vault-loop' "$ref#$system" "Build plan: $($rm.name)" "<p>$(& $h $rm.summary)</p>" 'Proposed' @('build-plan') 'medium'
+    $bpKey = "$ident-$($bp.sequence_id)"
+
+    $mods = @($rm.modules | Where-Object { $null -ne $_ })
+    $keysByMod = @(); $modIds = @()
+    $nItems = 0
+    for ($m = 0; $m -lt $mods.Count; $m++) {
+      $mod = $mods[$m]
+      $at = "adding module $($m + 1) of $($mods.Count)"
+      $pm = $haveMods["$($mod.name)"]
+      if (-not $pm) { $pm = Invoke-Plane POST "/projects/$pid_/modules/" @{ name = "$($mod.name)"; description = "$($mod.goal)" }; $haveMods["$($mod.name)"] = $pm }
+      $ids = @(); $keys = @()
+      $its = @($mod.items | Where-Object { $null -ne $_ })
+      for ($i = 0; $i -lt $its.Count; $i++) {
+        $it = $its[$i]
+        $html = "<p>$(& $h $it.description)</p>"
+        $acc = @($it.acceptance | Where-Object { "$_".Trim() })
+        if ($acc.Count) { $html += '<p>Acceptance:</p><ul>' + (($acc | ForEach-Object { "<li>$(& $h $_)</li>" }) -join '') + '</ul>' }
+        $req = @($it.requirements | Where-Object { "$_".Trim() })
+        if ($req.Count) { $html += "<p>Requirements: $(& $h ($req -join ', '))</p>" }
+        $html += "<p>Module goal: $(& $h $mod.goal)</p>"
+        $r = & $item 'vault-loop-build' "$ident/m$($m + 1)/i$($i + 1)" "$($it.name)" $html 'Proposed' @() $null
+        $ids += "$($r.id)"; $keys += "$ident-$($r.sequence_id) $($it.name)"; $nItems++
       }
-      Initialize-LoopProject $pid_ | Out-Null
-      $states = @{}; foreach ($x in @(Get-All "/projects/$pid_/states/")) { $states[$x.name] = $x.id }
-      $labels = @{}; foreach ($x in @(Get-All "/projects/$pid_/labels/")) { $labels[$x.name] = $x.id }
-      $url = { param($seq) "$($cfg.planeWebUrl)/$($cfg.workspace)/browse/$ident-$seq/" }
-      $newItem = {
-        param([string]$name, [string]$html, [string]$state, [string[]]$labelNames, [string]$priority, [hashtable]$extra)
-        $b = @{ name = $name; description_html = $html; state = $states[$state]; labels = @($labelNames | ForEach-Object { $labels[$_] } | Where-Object { $_ })
-                priority = $(if ($priority) { $priority } else { 'none' }) }
-        if ($extra) { foreach ($k in $extra.Keys) { $b[$k] = $extra[$k] } }
-        Invoke-Plane POST "/projects/$pid_/issues/" $b
-      }
-      $h = { param([string]$t) ConvertTo-Html $t }
+      $at = "linking module $($m + 1)'s items"
+      & $link $pm.id $ids
+      $keysByMod += , $keys; $modIds += $pm.id
+    }
 
-      # The Build plan first, so it is <IDENT>-1; its full description once the rest exists.
-      $bp = & $newItem "Build plan: $($rm.name)" "<p>$(& $h $rm.summary)</p>" 'Proposed' @('build-plan') 'medium' @{ external_source = 'vault-loop'; external_id = "$ref#$system" }
-      $bpKey = "$ident-$($bp.sequence_id)"
+    $at = 'adding the decisions'
+    $decKeys = @()
+    $d = 0
+    foreach ($dec in @($rm.decisions | Where-Object { $null -ne $_ })) {
+      $d++
+      $html = "<p>$(& $h $dec.question)</p>"
+      $opts = @($dec.options | Where-Object { "$_".Trim() })
+      if ($opts.Count) { $html += '<p>Options:</p><ul>' + (($opts | ForEach-Object { "<li>$(& $h $_)</li>" }) -join '') + '</ul>' }
+      $html += "<p>Blocks module: $([int]$dec.blocks_module)</p><p>Answer in a comment, then move this item to Approved. If it isn't needed, move it to Done.</p>"
+      $r = & $item 'vault-loop-build' "$ident/d$d" "$($dec.name)" $html 'Needs you' @('decision') $null
+      $decKeys += "$ident-$($r.sequence_id) $($dec.name) (blocks module $([int]$dec.blocks_module))"
+    }
 
-      $mods = @($rm.modules | Where-Object { $null -ne $_ })
-      $made = @()   # per module: @{ Id; Keys }
-      $nItems = 0
-      for ($m = 0; $m -lt $mods.Count; $m++) {
-        $mod = $mods[$m]
-        $pm = Invoke-Plane POST "/projects/$pid_/modules/" @{ name = "$($mod.name)"; description = "$($mod.goal)" }
-        $ids = @(); $keys = @()
-        foreach ($it in @($mod.items | Where-Object { $null -ne $_ })) {
-          $html = "<p>$(& $h $it.description)</p>"
-          $acc = @($it.acceptance | Where-Object { "$_".Trim() })
-          if ($acc.Count) { $html += '<p>Acceptance:</p><ul>' + (($acc | ForEach-Object { "<li>$(& $h $_)</li>" }) -join '') + '</ul>' }
-          $req = @($it.requirements | Where-Object { "$_".Trim() })
-          if ($req.Count) { $html += "<p>Requirements: $(& $h ($req -join ', '))</p>" }
-          $html += "<p>Module goal: $(& $h $mod.goal)</p>"
-          $r = & $newItem "$($it.name)" $html 'Proposed' @() $null $null
-          $ids += $r.id; $keys += "$ident-$($r.sequence_id) $($it.name)"; $nItems++
-        }
-        Invoke-Plane POST "/projects/$pid_/modules/$($pm.id)/module-issues/" @{ issues = $ids } | Out-Null
-        $made += @{ Id = $pm.id; Keys = $keys }
-      }
+    $at = 'adding the Deploy + Release gate'
+    $gateFile = if ($standards) { Join-Path $standards 'Release gate.md' } else { $null }
+    $gateHtml = if ($gateFile -and (Test-Path -LiteralPath $gateFile)) { ConvertTo-HtmlParas ([System.IO.File]::ReadAllText($gateFile)) }
+                else { '<p>Release gate: deploy the system, then check its backups and a tested restore, monitoring and alerts, and its hostname before moving this item to Done.</p>' }
+    $gate = & $item 'vault-loop-build' "$ident/gate" 'Deploy + Release gate' ('<p>Yours, never coded: deploy the system, go through this checklist, then move this item to Done.</p>' + $gateHtml) 'Needs you' @('release-gate') $null
+    & $link $modIds[-1] @("$($gate.id)")
+    $gateKey = "$ident-$($gate.sequence_id)"
 
-      $decKeys = @()
-      foreach ($dec in @($rm.decisions | Where-Object { $null -ne $_ })) {
-        $html = "<p>$(& $h $dec.question)</p>"
-        $opts = @($dec.options | Where-Object { "$_".Trim() })
-        if ($opts.Count) { $html += '<p>Options:</p><ul>' + (($opts | ForEach-Object { "<li>$(& $h $_)</li>" }) -join '') + '</ul>' }
-        $html += "<p>Blocks module: $([int]$dec.blocks_module)</p><p>Answer in a comment, then move this item to Done.</p>"
-        $r = & $newItem "$($dec.name)" $html 'Needs you' @('decision') $null $null
-        $decKeys += "$ident-$($r.sequence_id) $($dec.name) (blocks module $([int]$dec.blocks_module))"
-      }
+    $at = 'writing the Build plan'
+    $order = for ($m = 0; $m -lt $mods.Count; $m++) {
+      "<p>Module $($m + 1): $(& $h $mods[$m].name) - $(& $h $mods[$m].goal)</p><ul>" + (($keysByMod[$m] | ForEach-Object { "<li>$(& $h $_)</li>" }) -join '') + '</ul>'
+    }
+    $nc = @($rm.not_covered | Where-Object { $null -ne $_ })
+    $bpHtml = "<p>$(& $h $rm.summary)</p>" +
+      "<p>Repo: $(& $h $rm.repo) ($(& $h $rm.visibility))</p>" +
+      "<h3>Order</h3>$($order -join '')<p>Last: $gateKey Deploy + Release gate (yours: deploy, tick the gate, move it to Done).</p>" +
+      '<h3>Decisions</h3>' + $(if ($decKeys.Count) { '<p>Answer each in a comment, then move it to Approved; move one that isn''t needed to Done.</p><ul>' + (($decKeys | ForEach-Object { "<li>$(& $h $_)</li>" }) -join '') + '</ul>' } else { '<p>None.</p>' }) +
+      '<h3>Not covered</h3>' + $(if ($nc.Count) { '<ul>' + (($nc | ForEach-Object { "<li>$(& $h "$($_.id): $($_.why)")</li>" }) -join '') + '</ul>' } else { '<p>None.</p>' }) +
+      '<h3>To approve</h3><p>Move this item to Approved to start the build; comment <code>auto-merge</code> to let PRs merge themselves.</p>' +
+      "<p>From the inbox vault: <code>$(& $h $ref)</code></p>"
+    Invoke-Plane PATCH "/projects/$pid_/issues/$($bp.id)/" @{ description_html = $bpHtml } | Out-Null
 
-      $gateFile = if ($standards) { Join-Path $standards 'Release gate.md' } else { $null }
-      $gateHtml = if ($gateFile -and (Test-Path -LiteralPath $gateFile)) { ConvertTo-HtmlParas ([System.IO.File]::ReadAllText($gateFile)) }
-                  else { '<p>Release gate: deploy the system, then check its backups and a tested restore, monitoring and alerts, and its hostname before moving this item to Done.</p>' }
-      $gate = & $newItem 'Deploy + Release gate' ('<p>Yours, never coded: deploy the system, go through this checklist, then move this item to Done.</p>' + $gateHtml) 'Needs you' @('release-gate') $null $null
-      Invoke-Plane POST "/projects/$pid_/modules/$($made[-1].Id)/module-issues/" @{ issues = @($gate.id) } | Out-Null
-      $gateKey = "$ident-$($gate.sequence_id)"
-
-      $order = for ($m = 0; $m -lt $mods.Count; $m++) {
-        "<p>Module $($m + 1): $(& $h $mods[$m].name) - $(& $h $mods[$m].goal)</p><ul>" + (($made[$m].Keys | ForEach-Object { "<li>$(& $h $_)</li>" }) -join '') + '</ul>'
-      }
-      $nc = @($rm.not_covered | Where-Object { $null -ne $_ })
-      $bpHtml = "<p>$(& $h $rm.summary)</p>" +
-        "<p>Repo: $(& $h $rm.repo) ($(& $h $rm.visibility))</p>" +
-        "<h3>Order</h3>$($order -join '')<p>Last: $gateKey Deploy + Release gate (yours: deploy, tick the gate, move it to Done).</p>" +
-        '<h3>Decisions</h3>' + $(if ($decKeys.Count) { '<ul>' + (($decKeys | ForEach-Object { "<li>$(& $h $_)</li>" }) -join '') + '</ul>' } else { '<p>None.</p>' }) +
-        '<h3>Not covered</h3>' + $(if ($nc.Count) { '<ul>' + (($nc | ForEach-Object { "<li>$(& $h "$($_.id): $($_.why)")</li>" }) -join '') + '</ul>' } else { '<p>None.</p>' }) +
-        '<h3>To approve</h3><p>Move this item to Approved to start the build; comment <code>auto-merge</code> to let PRs merge themselves.</p>' +
-        "<p>From the inbox vault: <code>$(& $h $ref)</code></p>"
-      Invoke-Plane PATCH "/projects/$pid_/issues/$($bp.id)/" @{ description_html = $bpHtml } | Out-Null
-
+    $at = 'adding the registry row'
+    if (-not @(Read-Registry $registryPath | Where-Object { $_.System -eq $system }).Count) {
       Add-RegistryRow $registryPath @{ System = $system; Name = "$($rm.name)"; 'Plane project' = "``$ident``"; Repo = '-'
                                        Vault = $(if ($planName) { $planName } else { '-' }) }
-      $bpUrl = & $url $bp.sequence_id
-      Update-Note $full $note @{ status = 'queued'; plane = "[$bpKey]" } "plan ready in Plane: [$bpKey]($bpUrl) - review the Build plan, then move it to Approved (session $sid)"
-      return @{ status = 'done'; detail = "${ref}: plan ready as $bpKey ($nItems items in $($mods.Count) modules, $($decKeys.Count) decisions; session $sid)"; claude = $cj
-                alert = @{ title = "Plan ready: $($rm.name)"; msg = "$nItems items in $($mods.Count) modules, $($decKeys.Count) decisions - review the Build plan"
-                           priority = 'default'; tags = 'clipboard'; click = $bpUrl } }
-    } catch {
-      $err = "$($_.Exception.Message)"
-      if ($err.Length -gt 1500) { $err = $err.Substring(0, 1500) + '...' }
-      # Open, not ready: a retry would run the planner again only to find $ident taken.
-      # The clean-up instruction comes before the error, which the Loop line may cut short.
-      try { Update-Note $full $note @{ status = 'open' } "needs you: creating $ident in Plane failed part-way; clean up project $ident by hand, then set ready. Error: $err" }
-      catch { Log "  (could not update ${ref}: $($_.Exception.Message))" }
-      return @{ status = 'failed'; detail = "${ref}: creating the plan in Plane failed part-way ($ident): $err"
-                alert = @{ title = "Plan failed: $base"; msg = "Creating $ident in Plane failed part-way: $err"; priority = 'high'; tags = 'x' } }
     }
-  } finally {
-    foreach ($fn in 'prompt.md', 'claude.json', 'roadmap.json', 'result.md') { $p = Join-Path $jobDir $fn; if (Test-Path $p) { Copy-Item $p $sessDir -Force } }
-    Remove-Item -Recurse -Force $jobDir -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $resumePath -Force -ErrorAction SilentlyContinue
+    $bpUrl = & $url $bp.sequence_id
+    $how = if ($saved) { 'continued after the earlier stop' } else { "session $sid" }
+    Update-Note $full $note @{ status = 'queued'; plane = "[$bpKey]" } "plan ready in Plane: [$bpKey]($bpUrl) - review the Build plan, then move it to Approved ($how)"
+    return @{ status = 'done'; detail = "${ref}: plan ready as $bpKey ($nItems items in $($mods.Count) modules, $($decKeys.Count) decisions; $how)"; claude = $cj
+              alert = @{ title = "Plan ready: $($rm.name)"; msg = "$nItems items in $($mods.Count) modules, $($decKeys.Count) decisions - review the Build plan"
+                         priority = 'default'; tags = 'clipboard'; click = $bpUrl } }
+  } catch {
+    $err = "$($_.Exception.Message)"
+    if ($err.Length -gt 1500) { $err = $err.Substring(0, 1500) + '...' }
+    # Open, not ready: a retry waits for you. What exists stays; the instruction comes
+    # before the error, which the Loop line may cut short.
+    $what = "creating $ident in Plane stopped while $at"
+    try { Update-Note $full $note @{ status = 'open' } "needs you: $what; what was made is kept - set this note to ready to continue where it stopped (same plan, no new Claude run). Error: $err" }
+    catch { Log "  (could not update ${ref}: $($_.Exception.Message))" }
+    return @{ status = 'failed'; detail = "${ref}: $what ($($script:madeNow) items added this time): $err"
+              alert = @{ title = "Plan stopped: $base"; msg = "$what; set the note to ready to continue. $err"; priority = 'high'; tags = 'x' } }
   }
 }
 
@@ -455,12 +525,17 @@ function Invoke-Decision($f) {
   }
 }
 
-# Done decisions with the owner's answer, for the module prompt: @{ Key; Question; Answer }.
+# Answered decisions, for the module prompt: @{ Key; Question; Answer }. Only those the
+# worker recorded (moved to Approved with an answer); one the owner moved straight to Done
+# was not needed and is left out.
 function Get-DecisionAnswers($build) {
   $doneId = (@(Get-All "/projects/$($build.Proj.id)/states/") | Where-Object { $_.name -eq 'Done' } | Select-Object -First 1).id
+  $me = "$((Get-Me).id)"
   return @(foreach ($d in $build.Decisions) {
     if (-not $doneId -or "$($d.state)" -ne "$doneId") { continue }
-    $q = (ConvertFrom-BuildHtml "$($d.description_html)") -split "`n" | Where-Object { $_ -notmatch '^\s*Blocks module:' }
+    $cs = @(Get-All "/projects/$($build.Proj.id)/issues/$($d.id)/comments/")
+    if (-not @($cs | Where-Object { "$($_.created_by)" -eq $me -and "$($_.comment_html)" -match 'vault-loop: answer recorded' }).Count) { continue }
+    $q = (ConvertFrom-BuildHtml "$($d.description_html)") -split "`n" | Where-Object { $_ -notmatch '^\s*(Blocks module:|Answer in a comment)' }
     @{ Key = "$($build.Proj.identifier)-$($d.sequence_id)"; Question = (($q -join "`n") -replace "`n{3,}", "`n`n").Trim()
        Answer = (Get-LatestOwnerComment $build.Proj $d) }
   })

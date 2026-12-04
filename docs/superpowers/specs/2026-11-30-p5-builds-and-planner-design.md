@@ -95,7 +95,7 @@ the owner's Merge, or `auto-merge` on a build the owner approved.
 States stay the seven from Phase 4 (Proposed, Approved, Agent working, In
 review, Merge, Done, Needs you). New labels, added by `setup-plane.ps1`:
 `build-plan`, `decision`, `planner` (on items the planner started, so the owner
-can tell them apart). New projects made by a build get the states and labels
+can tell them apart), `release-gate` (the Deploy + Release gate item). New projects made by a build get the states and labels
 too.
 
 ### 1. The plan step (new job kind `plan-build`)
@@ -134,10 +134,22 @@ then with the bot's Plane token:
    the repo, the order, and how to approve: "move to Approved; comment
    `auto-merge` to let PRs merge themselves"
 4. each decision as an item (label `decision`) in **Needs you**, with the question
+4a. a **Deploy + Release gate** item (label `release-gate`), last in the last
+   Module, in **Needs you**, with the gate checklist; it is never coded
 5. adds a registry row: System, Name, Plane project, Repo (marked planned),
    Vault (the `plan:` folder)
 6. note: `status: queued`, `plane: [NB-1]` (the Build plan item), a `## Loop` line
 7. ntfy: **Plan ready: News Bulletin** (opens the Build plan item)
+
+Creating the project needs loop-bot to be a workspace **Admin** in Plane (a 403
+otherwise: the note says so; give Admin once, ahead of the first idea).
+
+**Resume, never restart (owner's rule, 4 Dec).** The checked roadmap is saved
+(`~\.vault-loop\builds\<system>.json`) before anything is created. Every step
+first looks for what exists (items by external id, Modules by name, Module links
+by membership) and adds only what is missing. If Plane stops part-way, what was
+made is kept and the note says at which step and why; setting it ready again
+continues with the same roadmap: no second Claude run, no use of the cap.
 
 Item order is the Plane sequence order the worker created them in; the worker
 keeps no separate list.
@@ -147,8 +159,9 @@ keeps no separate list.
 Build plan → **Approved** (the existing webhook queues `plane-item`). The worker
 sees the `build-plan` label and, instead of coding:
 
-- reads the comments on the Build plan item; any comment by a non-bot user
-  containing `auto-merge` (case-insensitive) turns auto-merge on for the build.
+- reads the comments on the Build plan item; a comment by a non-bot user that
+  is, or has a line that is, exactly `auto-merge` (any case) turns auto-merge on
+  for the build ("no auto-merge" or a sentence mentioning it does not).
   It is re-read on every later step, so deleting the comment turns it off
 - runs a **create-repo** step: GitHub token only, `gh repo create <repo>
   --<visibility> --add-readme`. The repo name it created is recorded on the
@@ -199,7 +212,8 @@ opens (no AI holds a Plane token).
 Created in Needs you. The owner comments the answer and moves the item to
 **Approved**. The worker sees the `decision` label, records nothing in git,
 moves it to **Done**, and the answer (the owner's latest comment) is passed into
-every later item's prompt. The first item after a decision may correct the plan
+every later item's prompt. A decision that is not needed: the owner moves it
+straight to **Done**; it unblocks its Module and nothing of it reaches a prompt. The first item after a decision may correct the plan
 vault's notes the answer made wrong (the existing vault rule).
 
 ### 5. The planner and the dispatcher

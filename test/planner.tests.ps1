@@ -204,7 +204,7 @@ try {
   Check "planner: an order with no valid id -> failed, plan.json kept, one alert" ($jg.status -eq 'failed' -and (Get-Content -Raw $planJson) -eq $before -and
     (Alerts 'Planner failed').Count -eq $fails + 1 -and (StateJson).lastPlanFailDay -eq '2026-12-03')
 
-  # === The dispatcher (Task 10) ================================================================
+  # === The dispatcher (Task 11) ================================================================
   # Two more registry projects: GAM gets a Build plan with an empty Module, DEL a Module but no
   # Build plan (Review Focus 4).
   Write-Note 'Systems.md' @'

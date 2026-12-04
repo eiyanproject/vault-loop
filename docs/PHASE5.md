@@ -43,13 +43,22 @@ build. So is a new system id with anything but letters, digits, `.`, `_` and `-`
 
 **If loop-bot cannot create projects (HTTP 403):** the note goes to `open` and
 says so. In Plane, make loop-bot a workspace **Admin** (*Workspace settings →
-Members*), then set the note `ready` again. Do not run `setup-plane` for it: a
+Members*), then set the note `ready` again. Give it Admin once, ahead of your
+first idea, and this never comes up. Do not run `setup-plane` for it: a
 registry row would turn the retry into an ordinary item.
 
-**If Plane fails part-way** while the plan is being created, nothing is rolled
-back. The note goes to `open` with "creating `<ID>` in Plane failed part-way;
-clean up project `<ID>` by hand, then set ready", and the phone gets **Plan
-failed**. Delete the half-made project in Plane, then set the note `ready`.
+**If Plane stops part-way** while the plan is being created, what was made is
+kept. The note goes to `open` with "creating `<ID>` in Plane stopped while
+<step>; what was made is kept - set this note to ready to continue where it
+stopped", the error, and the phone gets **Plan stopped**. Fix the cause, then set
+the note `ready`: the worker continues with the **same roadmap** (no second Claude
+run, no use of the daily cap) and adds only what is missing. It finds what exists
+by the items' external ids (source `vault-loop-build`) and the Modules' names.
+
+The roadmap waits in `~\.vault-loop\builds\<system>.json` from the moment it is
+checked until the plan is complete (a 403 keeps it too). Delete that file to
+plan the idea from scratch instead; if the identifier was taken by someone else
+meanwhile, the file is dropped and the next try plans again.
 
 ## Approving a build
 
@@ -119,10 +128,12 @@ requests take the normal change route, and its errors auto-start per
 ## Decision items
 
 Open questions in the roadmap become items with the `decision` label, in
-**Needs you**. Answer in a **comment**, then move the item to **Approved** (or
-**Done**; both work). The worker moves an Approved decision to Done, and your
-latest comment goes into the prompt of every later item of that build. A
-decision names the Module it blocks; that Module waits until it is Done. Decision
+**Needs you**. Answer in a **comment**, then move the item to **Approved**: the
+worker records the answer, moves the item to Done, and your latest comment goes
+into the prompt of every later item of that build. A decision that turns out not
+to be needed: move it straight to **Done**. It unblocks the build, and no comment
+on it reaches any prompt. A decision names the Module it blocks; that Module
+waits until it is Done. Decision
 items and the Gate sit in Needs you by design, so they do not stop the chain.
 
 ## Standards: requirements and checklists
@@ -255,7 +266,7 @@ New, on top of `docs/PHASE4.md`'s:
 | When | Title | Priority |
 |---|---|---|
 | A roadmap was created | Plan ready: `<name>` | default |
-| Creating a roadmap failed part-way | Plan failed: `<note>` | high |
+| Creating a roadmap in Plane stopped part-way | Plan stopped: `<note>` | high |
 | The Build plan was approved and the repo made | Build started: `<name>` | default |
 | The daily plan is ready | Today's plan | default |
 | The planner failed (once a day), also when none of its ids is an open item | Planner failed | default |

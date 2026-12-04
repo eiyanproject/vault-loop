@@ -218,8 +218,22 @@ kept
     $n -match '(?m)^status: open$' -and $n -match 'make loop-bot a workspace Admin in Plane \(Workspace settings -> Members\), then set this note back to ready' -and
     $n -notmatch 'setup-plane' -and -not (Proj 'DEN') -and @((Dump).projects).Count -eq $projCount -and (Alerts 'Needs you: Denied').Count -eq 1)
   Invoke-RestMethod -Method Post "$($plane.Url)/_deny_project_create" -ContentType 'application/json' -Body '{"on": false}' | Out-Null
+  Check "plan: 403 -> the roadmap is saved for the retry" (Test-Path (Join-Path $cfgDir 'builds\denied.json'))
 
-  # --- Plane fails part-way: the note goes to open, no retry wastes a plan run -----------
+  # Ready again once loop-bot is Admin: the saved roadmap is used, Claude is not run again.
+  function SetReady([string]$ref) {
+    $p = Join-Path $vault $ref
+    [System.IO.File]::WriteAllText($p, ([System.IO.File]::ReadAllText($p) -replace '(?m)^status: open$', 'status: ready'), $u8)
+  }
+  $planCalls = @(Calls | Where-Object step -eq 'plan').Count
+  SetReady 'Wishlist/Denied.md'; Triage 'Wishlist/Denied.md'
+  $out = Run (Fixture 'other' ((Roadmap) | ForEach-Object { $_.identifier = 'OTHER'; $_ }))
+  $den = Proj 'DEN'
+  Check "plan: 403 then ready -> continues with the saved plan, no second Claude run" ($den -and @($den.issues).Count -eq 6 -and -not (Proj 'OTHER') -and
+    @(Calls | Where-Object step -eq 'plan').Count -eq $planCalls -and (Note 'Wishlist/Denied.md') -match '(?m)^status: queued$' -and
+    -not (Test-Path (Join-Path $cfgDir 'builds\denied.json')))
+
+  # --- Plane fails part-way: what exists is kept, the note goes to open ------------------
   Invoke-RestMethod -Method Post "$($plane.Url)/_fail_module_issues" -ContentType 'application/json' -Body '{"on": true}' | Out-Null
   $rHalf = Roadmap; $rHalf.identifier = 'HALF'
   Write-Note 'Wishlist/Half.md' ($idea -replace 'systems: \[news\]', 'systems: [half]')
@@ -229,15 +243,40 @@ kept
   Invoke-RestMethod -Method Post "$($plane.Url)/_fail_module_issues" -ContentType 'application/json' -Body '{"on": false}' | Out-Null
   $n = Note 'Wishlist/Half.md'
   $jH = @(Jobs | Where-Object ref -eq 'Wishlist/Half.md')[0]
-  Check "plan: Plane fails part-way -> job failed, note open with the clean-up line" ($jH.status -eq 'failed' -and (Proj 'HALF') -and
-    $n -match '(?m)^status: open$' -and $n -match 'needs you: creating HALF in Plane failed part-way; clean up project HALF by hand, then set ready\. Error: .*HTTP 500')
-  Check "plan: Plane fails part-way -> alert Plan failed" ((Alerts 'Plan failed: Half').Count -eq 1)
+  Check "plan: Plane fails part-way -> job failed, project kept, note says where it stopped and how to continue" ($jH.status -eq 'failed' -and (Proj 'HALF') -and
+    $n -match '(?m)^status: open$' -and
+    $n -match "needs you: creating HALF in Plane stopped while linking module 1's items; what was made is kept - set this note to ready to continue where it stopped \(same plan, no new Claude run\)\. Error: .*HTTP 500")
+  Check "plan: Plane fails part-way -> alert Plan stopped" ((Alerts 'Plan stopped: Half').Count -eq 1)
   $planCalls = @(Calls | Where-Object step -eq 'plan').Count
   Remove-Item (Join-Path $cfgDir 'state.json') -ErrorAction SilentlyContinue
   Invoke-RestMethod -Method Post "$($n8n.Url)/_enqueue" -ContentType 'application/json' -Body '{"kind":"scan","ref":"ready"}' | Out-Null
   $out = Run (Fixture 'half' $rHalf)
   Check "plan: Plane fails part-way -> the next scan runs no second plan" (@(Calls | Where-Object step -eq 'plan').Count -eq $planCalls -and
     (Note 'Wishlist/Half.md') -match '(?m)^status: open$')
+
+  function StartsNow { $sp = Join-Path $cfgDir 'state.json'; if (Test-Path $sp) { @((Get-Content -Raw $sp | ConvertFrom-Json).codingStarts | Where-Object { $_ }).Count } else { 0 } }
+  # Ready again: continues where it stopped - nothing made twice, no Claude run, no cap use.
+  $halfBefore = @((Proj 'HALF').issues).Count
+  $starts = (StartsNow)
+  SetReady 'Wishlist/Half.md'; Triage 'Wishlist/Half.md'
+  $out = Run (Fixture 'other' ((Roadmap) | ForEach-Object { $_.identifier = 'OTHER'; $_ }))
+  $hp = Proj 'HALF'
+  $hSeq = @{}; foreach ($i in $hp.issues) { $hSeq[[int]$i.sequence_id] = $i }
+  $hm = @($hp.modules)
+  $hItems = @($hp.issues | Where-Object { $_.external_source -eq 'vault-loop-build' -and $_.external_id -match '/m\d+/i\d+$' })
+  Check "plan: continue -> the half project is finished, nothing duplicated, items in order" ($halfBefore -ge 2 -and @($hp.issues).Count -eq 6 -and
+    $hm.Count -eq 2 -and (@($hm | ForEach-Object name) -join '|') -eq 'Phase 1 - one keyword|Phase 2 - many keywords' -and
+    (@($hItems | Sort-Object { [int]$_.sequence_id } | ForEach-Object name) -join '|') -eq 'Fetch one source|Show the page|Add keywords' -and
+    @($hm[0].issue_ids).Count -eq 2 -and @($hm[1].issue_ids).Count -eq 2 -and @($hp.issues | Where-Object name -eq 'Deploy + Release gate').Count -eq 1 -and
+    @($hm[1].issue_ids)[-1] -eq @($hp.issues | Where-Object name -eq 'Deploy + Release gate')[0].id)
+  $n = Note 'Wishlist/Half.md'
+  Check "plan: continue -> no Claude run, no cap use, note queued, registry row, saved plan removed" (
+    @(Calls | Where-Object step -eq 'plan').Count -eq $planCalls -and -not (Proj 'OTHER') -and
+    (StartsNow) -eq $starts -and
+    $n -match '(?m)^status: queued$' -and $n -match 'continued after the earlier stop' -and (Alerts 'Plan ready: News Bulletin').Count -ge 2 -and
+    [System.IO.File]::ReadAllText((Join-Path $vault 'Systems.md')) -match '(?m)^\| half \| News Bulletin \| - \| `HALF` \|' -and
+    -not (Test-Path (Join-Path $cfgDir 'builds\half.json')))
+  Check "plan: build items are not read as linked to a ticket note" (@($hp.issues | Where-Object { $_.external_source -eq 'vault-loop' }).Count -eq 1)
 
   # --- Phase 5 task 5: approving the Build plan creates the repo, once ---------------------
   . (Join-Path $root 'pc\builds.ps1')
@@ -336,7 +375,16 @@ kept
   $b = Get-Build (Proj 'NB')
   $ans = @(Get-DecisionAnswers $b)
   Check "decision: answer is the owner's latest comment" ($ans.Count -eq 1 -and $ans[0].Key -eq 'NB-5' -and $ans[0].Answer -eq 'Go with Digest & ship' -and
-    $ans[0].Question -match 'What is it called\?' -and $ans[0].Question -match 'Digest' -and $ans[0].Question -notmatch 'Blocks module')
+    $ans[0].Question -match 'What is it called\?' -and $ans[0].Question -match 'Digest' -and $ans[0].Question -notmatch 'Blocks module' -and
+    $ans[0].Question -notmatch 'Answer in a comment')
+
+  # A decision moved straight to Done was not needed: it unblocks the build, its comment is not used.
+  $hp = Proj 'HALF'; $hd = @($hp.issues | Where-Object name -eq 'Pick the name')[0]
+  Check "decision: the item says Approved to answer, Done if not needed" ($hd.description_html -match 'move this item to Approved\. If it isn.t needed, move it to Done')
+  Api5 PATCH "/projects/$($hp.id)/issues/$($hd.id)/" @{ state = @($hp.states | Where-Object name -eq 'Done')[0].id } | Out-Null
+  Invoke-RestMethod -Method Post "$($plane.Url)/_comment" -ContentType 'application/json' -Body (@{ project = $hp.id; issue = $hd.id; comment_html = '<p>skip this</p>'; created_by = 'u-owner' } | ConvertTo-Json) | Out-Null
+  $hb = Get-Build (Proj 'HALF')
+  Check "decision: moved straight to Done -> left out of the answers" (@($hb.Decisions).Count -eq 1 -and @(Get-DecisionAnswers $hb).Count -eq 0)
 
   # --- Phase 5 task 7: build items in the coding run, proposed items, auto-merge -----------
   # NB now: Build plan In review with the owner's auto-merge comment, NB-5 answered,
