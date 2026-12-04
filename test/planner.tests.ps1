@@ -180,7 +180,9 @@ try {
 
   # --- a usage-limit pause: no planner run, a plan-day job waits queued -------------------------
   Set-Config '2026-12-03T07:00:00'
-  $s = StateJson; $s.pausedUntil = ([DateTimeOffset][datetime]'2026-12-03T07:00:00').ToUnixTimeSeconds() + 7200; PutState $s
+  # The pause is checked against the real clock (planNow only moves the planner's own day and hour),
+  # so it must end in the real future - a fixed date stops pausing once that day has passed.
+  $s = StateJson; $s.pausedUntil = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 7200; PutState $s
   Enq 'plan-day' 'now2'
   $null = RunWorker $good
   $j2 = @(Jobs | Where-Object { $_.kind -eq 'plan-day' -and $_.ref -eq 'now2' })[0]
