@@ -4,8 +4,9 @@
 # The plan step: a ready idea note for one system not in the registry becomes a
 # Plane roadmap. One container with the Claude token only reads the note (and the
 # plan vault named by its plan:) and writes /job/roadmap.json; the worker checks it
-# and creates the project, Modules, items, Build plan, decisions and the Deploy +
-# Release gate with the bot's Plane token.
+# and creates the project, Modules, Build plan, decisions and the Deploy + Release gate
+# with the bot's Plane token. The roadmap's items go into the note under "## Tickets";
+# each becomes an item in its Module when the owner ticks it (Add-BuildLineItem).
 
 $MaxRoadmapItems = 60
 
@@ -218,8 +219,8 @@ exit 0
   }
 }
 
-# Creates a checked roadmap in Plane: the project, Modules, items, Build plan, decisions
-# and the Deploy + Release gate. Every step first looks for what an earlier, stopped
+# Creates a checked roadmap in Plane: the project, Modules (empty), Build plan, decisions
+# and the Deploy + Release gate, and writes the items into the note as ticket lines. Every step first looks for what an earlier, stopped
 # attempt made (items by external id, Modules by name, links by membership), so running
 # it again continues where it stopped and never duplicates. $resumePath holds the saved
 # roadmap and, once made, the project id; it is removed when everything exists.
@@ -293,30 +294,18 @@ function New-BuildInPlane([string]$ref, $note, [string]$full, [string]$system, [
     $bp = & $item 'vault-loop' "$ref#$system" "Build plan: $($rm.name)" "<p>$(& $h $rm.summary)</p>" 'Proposed' @('build-plan') 'medium'
     $bpKey = "$ident-$($bp.sequence_id)"
 
+    # The Modules, empty: the roadmap's items go into the note's "## Tickets" list, and each
+    # becomes an item in its Module only when the owner ticks it (Add-BuildLineItem).
     $mods = @($rm.modules | Where-Object { $null -ne $_ })
-    $keysByMod = @(); $modIds = @()
+    $modIds = @()
     $nItems = 0
     for ($m = 0; $m -lt $mods.Count; $m++) {
       $mod = $mods[$m]
       $at = "adding module $($m + 1) of $($mods.Count)"
       $pm = $haveMods["$($mod.name)"]
       if (-not $pm) { $pm = Invoke-Plane POST "/projects/$pid_/modules/" @{ name = "$($mod.name)"; description = "$($mod.goal)" }; $haveMods["$($mod.name)"] = $pm }
-      $ids = @(); $keys = @()
-      $its = @($mod.items | Where-Object { $null -ne $_ })
-      for ($i = 0; $i -lt $its.Count; $i++) {
-        $it = $its[$i]
-        $html = "<p>$(& $h $it.description)</p>"
-        $acc = @($it.acceptance | Where-Object { "$_".Trim() })
-        if ($acc.Count) { $html += '<p>Acceptance:</p><ul>' + (($acc | ForEach-Object { "<li>$(& $h $_)</li>" }) -join '') + '</ul>' }
-        $req = @($it.requirements | Where-Object { "$_".Trim() })
-        if ($req.Count) { $html += "<p>Requirements: $(& $h ($req -join ', '))</p>" }
-        $html += "<p>Module goal: $(& $h $mod.goal)</p>"
-        $r = & $item 'vault-loop-build' "$ident/m$($m + 1)/i$($i + 1)" "$($it.name)" $html 'Proposed' @() $null
-        $ids += "$($r.id)"; $keys += "$ident-$($r.sequence_id) $($it.name)"; $nItems++
-      }
-      $at = "linking module $($m + 1)'s items"
-      & $link $pm.id $ids
-      $keysByMod += , $keys; $modIds += $pm.id
+      $modIds += $pm.id
+      $nItems += @($mod.items | Where-Object { $null -ne $_ }).Count
     }
 
     $at = 'adding the decisions'
@@ -342,12 +331,14 @@ function New-BuildInPlane([string]$ref, $note, [string]$full, [string]$system, [
 
     $at = 'writing the Build plan'
     $order = for ($m = 0; $m -lt $mods.Count; $m++) {
-      "<p>Module $($m + 1): $(& $h $mods[$m].name) - $(& $h $mods[$m].goal)</p><ul>" + (($keysByMod[$m] | ForEach-Object { "<li>$(& $h $_)</li>" }) -join '') + '</ul>'
+      "<p>Module $($m + 1): $(& $h $mods[$m].name) - $(& $h $mods[$m].goal)</p><ul>" +
+        ((@($mods[$m].items | Where-Object { $null -ne $_ }) | ForEach-Object { "<li>$(& $h $_.name)</li>" }) -join '') + '</ul>'
     }
     $nc = @($rm.not_covered | Where-Object { $null -ne $_ })
     $bpHtml = "<p>$(& $h $rm.summary)</p>" +
       "<p>Repo: $(& $h $rm.repo) ($(& $h $rm.visibility))</p>" +
-      "<h3>Order</h3>$($order -join '')<p>Last: $gateKey Deploy + Release gate (yours: deploy, tick the gate, move it to Done).</p>" +
+      "<h3>Order</h3><p>Each item is a line under ## Tickets in the note $(& $h $ref): tick a line to make it a ticket here, in its Module.</p>" +
+      "$($order -join '')<p>Last: $gateKey Deploy + Release gate (yours: deploy, tick the gate, move it to Done).</p>" +
       '<h3>Decisions</h3>' + $(if ($decKeys.Count) { '<p>Answer each in a comment, then move it to Approved; move one that isn''t needed to Done.</p><ul>' + (($decKeys | ForEach-Object { "<li>$(& $h $_)</li>" }) -join '') + '</ul>' } else { '<p>None.</p>' }) +
       '<h3>Not covered</h3>' + $(if ($nc.Count) { '<ul>' + (($nc | ForEach-Object { "<li>$(& $h "$($_.id): $($_.why)")</li>" }) -join '') + '</ul>' } else { '<p>None.</p>' }) +
       '<h3>To approve</h3><p>Move this item to Approved to start the build; comment <code>auto-merge</code> to let PRs merge themselves.</p>' +
@@ -359,12 +350,16 @@ function New-BuildInPlane([string]$ref, $note, [string]$full, [string]$system, [
       Add-RegistryRow $registryPath @{ System = $system; Name = "$($rm.name)"; 'Plane project' = "``$ident``"; Repo = '-'
                                        Vault = $(if ($planName) { $planName } else { '-' }) }
     }
+    # The roadmap stays on the PC: a ticked line needs its item's text and Module.
+    $at = 'saving the roadmap'
+    Write-Utf8 (Get-RoadmapPath $system) (@{ ref = $ref; identifier = $ident; roadmap = $rm } | ConvertTo-Json -Depth 12)
     Remove-Item -LiteralPath $resumePath -Force -ErrorAction SilentlyContinue
     $bpUrl = & $url $bp.sequence_id
     $how = if ($saved) { 'continued after the earlier stop' } else { "session $sid" }
-    Update-Note $full $note @{ status = 'queued'; plane = "[$bpKey]" } "plan ready in Plane: [$bpKey]($bpUrl) - review the Build plan, then move it to Approved ($how)"
-    return @{ status = 'done'; detail = "${ref}: plan ready as $bpKey ($nItems items in $($mods.Count) modules, $($decKeys.Count) decisions; $how)"; claude = $cj
-              alert = @{ title = "Plan ready: $($rm.name)"; msg = "$nItems items in $($mods.Count) modules, $($decKeys.Count) decisions - review the Build plan"
+    Add-RoadmapLines $note $mods
+    Update-Note $full $note @{ status = 'queued'; plane = "[$bpKey]" } "plan ready in Plane: [$bpKey]($bpUrl) - tick the roadmap lines under ## Tickets to make them tickets, review the Build plan, then move it to Approved ($how)"
+    return @{ status = 'done'; detail = "${ref}: plan ready as $bpKey ($nItems roadmap lines in $($mods.Count) modules, $($decKeys.Count) decisions; $how)"; claude = $cj
+              alert = @{ title = "Plan ready: $($rm.name)"; msg = "$nItems roadmap lines in the note to tick, $($mods.Count) modules, $($decKeys.Count) decisions - review the Build plan"
                          priority = 'default'; tags = 'clipboard'; click = $bpUrl } }
   } catch {
     $err = "$($_.Exception.Message)"
@@ -377,6 +372,89 @@ function New-BuildInPlane([string]$ref, $note, [string]$full, [string]$system, [
     return @{ status = 'failed'; detail = "${ref}: $what ($($script:madeNow) items added this time): $err"
               alert = @{ title = "Plan stopped: $base"; msg = "$what; set the note to ready to continue. $err"; priority = 'high'; tags = 'x' } }
   }
+}
+
+# --- The roadmap as ticket lines in the note -----------------------------------------------
+
+# Where a made build's roadmap is kept (builds\<system>.roadmap.json).
+function Get-RoadmapPath([string]$system) {
+  $d = Join-Path $ConfigDir 'builds'
+  New-Item -ItemType Directory -Force -Path $d | Out-Null
+  return Join-Path $d "$system.roadmap.json"
+}
+
+# A roadmap item's Plane description.
+function Get-BuildItemHtml($it, $mod) {
+  $html = "<p>$(ConvertTo-Html "$($it.description)")</p>"
+  $acc = @($it.acceptance | Where-Object { "$_".Trim() })
+  if ($acc.Count) { $html += '<p>Acceptance:</p><ul>' + (($acc | ForEach-Object { "<li>$(ConvertTo-Html "$_")</li>" }) -join '') + '</ul>' }
+  $req = @($it.requirements | Where-Object { "$_".Trim() })
+  if ($req.Count) { $html += "<p>Requirements: $(ConvertTo-Html ($req -join ', '))</p>" }
+  return $html + "<p>Module goal: $(ConvertTo-Html "$($mod.goal)")</p>"
+}
+
+# Writes the roadmap into $note's lines (saved by the caller's Update-Note) under
+# "## Tickets": a "### Module n: name" heading per Module and "- [ ] item %%m<n>/i<n>%%" per
+# item, all unticked. Into the note's own Tickets section if it has one, else a new one
+# before "## Loop". Lines already there (an earlier, stopped attempt) are not added again.
+function Add-RoadmapLines($note, $mods) {
+  $lines = $note.Lines
+  $body = $lines | Select-Object -Skip ($note.FmEnd + 1)
+  if (@($body | Where-Object { $_ -match '%%\s*m\d+/i\d+\s*%%' }).Count) { return }
+  $add = @()
+  for ($m = 0; $m -lt $mods.Count; $m++) {
+    $add += ''; $add += "### Module $($m + 1): $($mods[$m].name)"; $add += ''
+    $its = @($mods[$m].items | Where-Object { $null -ne $_ })
+    for ($i = 0; $i -lt $its.Count; $i++) { $add += "- [ ] $(("$($its[$i].name)" -replace '\s+', ' ').Trim()) %%m$($m + 1)/i$($i + 1)%%" }
+  }
+  $tAt = -1; $loopAt = -1
+  for ($i = $note.FmEnd + 1; $i -lt $lines.Count; $i++) {
+    if ($tAt -lt 0 -and $lines[$i] -match '^##\s+Tickets\s*$') { $tAt = $i }
+    if ($loopAt -lt 0 -and $lines[$i] -match '^##\s+Loop\s*$') { $loopAt = $i }
+  }
+  if ($tAt -ge 0) {
+    $end = $tAt + 1
+    while ($end -lt $lines.Count -and $lines[$end] -notmatch '^##?\s') { $end++ }
+    while ($end -gt $tAt + 1 -and $lines[$end - 1].Trim() -eq '') { $end-- }
+  } else {
+    $head = @('## Tickets', '', 'Tick a line to make it a ticket in Plane, in its Module. Untick does nothing once the ticket exists.')
+    $end = if ($loopAt -ge 0) { $loopAt } else { $lines.Count }
+    while ($end -gt $note.FmEnd + 1 -and $lines[$end - 1].Trim() -eq '') { $end-- }
+    $add = @('') + $head + $add
+  }
+  if ($end -lt $lines.Count) { $add += '' }
+  for ($k = $add.Count - 1; $k -ge 0; $k--) { $lines.Insert($end, $add[$k]) }
+}
+
+# A ticked roadmap line ("m<n>/i<n>"): the item in the build's project and Module, from the
+# saved roadmap, or the one an earlier run made (same external id). Key, Url.
+function Add-BuildLineItem($row, [string]$mi) {
+  $rmPath = Get-RoadmapPath $row.System
+  if (-not (Test-Path -LiteralPath $rmPath)) { throw "no saved roadmap for $($row.System) on this PC ($rmPath)" }
+  $saved = Get-Content -Raw -LiteralPath $rmPath | ConvertFrom-Json
+  if ($mi -notmatch '^m(\d+)/i(\d+)$') { throw "bad roadmap line id $mi" }
+  $mods = @($saved.roadmap.modules | Where-Object { $null -ne $_ })
+  $m = [int]$Matches[1]; $i = [int]$Matches[2]
+  if ($m -lt 1 -or $m -gt $mods.Count) { throw "roadmap line ${mi}: no module $m" }
+  $its = @($mods[$m - 1].items | Where-Object { $null -ne $_ })
+  if ($i -lt 1 -or $i -gt $its.Count) { throw "roadmap line ${mi}: module $m has no item $i" }
+  $mod = $mods[$m - 1]; $it = $its[$i - 1]
+  $proj = Get-Project $row.Identifier
+  if (-not $proj) { throw "Plane has no project $($row.Identifier) for $($row.System)" }
+  $ext = "$($proj.identifier)/$mi"
+  $state = (@(Get-All "/projects/$($proj.id)/states/") | Where-Object { $_.name -eq 'Proposed' } | Select-Object -First 1).id
+  $r = Invoke-Plane POST "/projects/$($proj.id)/issues/" @{ name = "$($it.name)"; description_html = (Get-BuildItemHtml $it $mod); state = $state
+                                                            priority = 'none'; external_source = 'vault-loop-build'; external_id = $ext } -Allow 409
+  if ($r -and $r.PSObject.Properties.Name -contains 'HttpAllowed' -and $r.HttpAllowed -eq 409) {
+    # Made by an earlier run that stopped before writing the note back.
+    $r = Invoke-Plane GET "/projects/$($proj.id)/issues/?external_id=$([uri]::EscapeDataString($ext))&external_source=vault-loop-build"
+  }
+  $pm = @(Get-All "/projects/$($proj.id)/modules/") | Where-Object { "$($_.name)" -eq "$($mod.name)" } | Select-Object -First 1
+  if (-not $pm) { $pm = Invoke-Plane POST "/projects/$($proj.id)/modules/" @{ name = "$($mod.name)"; description = "$($mod.goal)" } }
+  $in = @(Get-All "/projects/$($proj.id)/modules/$($pm.id)/module-issues/" | ForEach-Object { "$($_.id)" })
+  if ($in -notcontains "$($r.id)") { Invoke-Plane POST "/projects/$($proj.id)/modules/$($pm.id)/module-issues/" @{ issues = @("$($r.id)") } | Out-Null }
+  $key = "$($proj.identifier)-$($r.sequence_id)"
+  return [pscustomobject]@{ Key = $key; Url = "$($cfg.planeWebUrl)/$($cfg.workspace)/browse/$key/" }
 }
 
 # --- Approving the build (design section 2) ------------------------------------------------
@@ -425,7 +503,10 @@ function Get-Build($proj, [switch]$NoAutoMerge) {
   if ($mods.Count -gt 1 -and -not @($mods | Where-Object { -not $_.created_at }).Count) { $mods = @($mods | Sort-Object { [datetime]$_.created_at }) }
   $modules = @(foreach ($m in $mods) {
     $items = @(Get-All "/projects/$($proj.id)/modules/$($m.id)/module-issues/" | ForEach-Object { $x = $byId["$($_.id)"]; if ($x) { $x } else { $_ } })
-    @{ Id = $m.id; Name = "$($m.name)"; Goal = "$($m.description)"; Items = @($items | Sort-Object { [int]$_.sequence_id }) }
+    # Roadmap order (/m<n>/i<n>), not creation order: lines may be ticked in any order.
+    # Anything else in the Module (the Gate, items added by hand) after them, by sequence_id.
+    $order = { if ("$($_.external_source)" -eq 'vault-loop-build' -and "$($_.external_id)" -match '/m\d+/i(\d+)$') { [int]$Matches[1] } else { 100000 + [int]$_.sequence_id } }
+    @{ Id = $m.id; Name = "$($m.name)"; Goal = "$($m.description)"; Items = @($items | Sort-Object $order) }
   })
   $repo = ''
   if ((ConvertFrom-BuildHtml "$($plan.description_html)") -match '(?m)^\s*Repo:\s*([\w.-]+/[\w.-]+)\s*\((public|private)\)') { $repo = $Matches[1] }

@@ -31,10 +31,32 @@ plan that has to wait leaves the note `ready` so the next scan retries it.
 | Step | Holds | Does |
 |---|---|---|
 | **plan** | Claude token only, no GitHub or Plane token | reads the idea note, the plan vault and the standards vault (read-only), writes `roadmap.json` |
-| the worker | the bot's Plane token | checks `roadmap.json`, then creates the project, its states and labels, one Module per phase, the items in **Proposed** in order, the **Build plan** item, one item per decision (in **Needs you**), the **Deploy + Release gate** item (in **Needs you**, label `release-gate`), and a registry row |
+| the worker | the bot's Plane token | checks `roadmap.json`, then creates the project, its states and labels, one (empty) Module per phase, the **Build plan** item, one item per decision (in **Needs you**), the **Deploy + Release gate** item (in **Needs you**, label `release-gate`), and a registry row; writes the roadmap's items into the note as unticked lines under `## Tickets` |
 
 The note becomes `queued` with `plane: [<key>]` (the Build plan item), and the
-phone gets **Plan ready: `<name>`**. A roadmap is refused (note back to `open`,
+phone gets **Plan ready: `<name>`**.
+
+**The roadmap is a ticket list in the note.** The items are not put in Plane
+yet. The note gets:
+
+```markdown
+## Tickets
+
+### Module 1: Phase 1 - one keyword
+
+- [ ] Fetch one source %%m1/i1%%
+- [ ] Show the page %%m1/i2%%
+```
+
+(`%%m1/i1%%` is an Obsidian comment, hidden in reading view: which roadmap item
+the line is.) Tick the lines you want: each becomes a **Proposed** item in its
+Module, with the roadmap's description, acceptance checks and requirement IDs,
+and the line gets its link (`docs/PHASE3.md`, Ticket lists). Tick more any time;
+the rest never reach Plane. The chain follows roadmap order, not the order you
+ticked in. The roadmap stays in `~\.vault-loop\builds\<system>.roadmap.json`
+for this (do not delete it while the build is open).
+
+A roadmap is refused (note back to `open`,
 the reason in its `## Loop` line) if it has no modules, more than 60 items, a bad
 identifier or repo, an identifier Plane already uses, or a name with `|`, a line
 break or more than 80 characters (it goes into the registry table). An idea that
@@ -53,7 +75,8 @@ kept. The note goes to `open` with "creating `<ID>` in Plane stopped while
 stopped", the error, and the phone gets **Plan stopped**. Fix the cause, then set
 the note `ready`: the worker continues with the **same roadmap** (no second Claude
 run, no use of the daily cap) and adds only what is missing. It finds what exists
-by the items' external ids (source `vault-loop-build`) and the Modules' names.
+by the items' external ids (source `vault-loop-build`) and the Modules' names,
+and never writes the roadmap lines into the note twice.
 
 The roadmap waits in `~\.vault-loop\builds\<system>.json` from the moment it is
 checked until the plan is complete (a 403 keeps it too). Delete that file to
@@ -89,7 +112,9 @@ item in its Modules that is not Done. It starts only when
 - every decision item that blocks its Module is Done
 - the previous item is Done (merged)
 
-It does not wait for the planner: a build approved at 10:00 starts the same day
+Only ticked lines exist as items, so the chain only ever starts those, and only
+when `autoStart` contains `build` (with `autoStart` empty you start each one
+yourself by moving it to Approved). It does not wait for the planner: a build approved at 10:00 starts the same day
 and moves as fast as the cap allows. A build's next item takes the **Build plan's
 priority** (Medium unless you change it in Plane): it goes after every candidate
 of higher priority and before lower, so errors and urgent or core work go first.

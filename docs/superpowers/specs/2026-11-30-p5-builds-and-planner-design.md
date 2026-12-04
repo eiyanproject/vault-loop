@@ -128,8 +128,12 @@ The worker validates it (schema, at most 60 items, identifier free in Plane),
 then with the bot's Plane token:
 
 1. creates the project and its states and labels
-2. one Module per roadmap phase, in order; items in **Proposed**, in order, each
-   with its acceptance criteria in the description and the Module set
+2. one Module per roadmap phase, in order, empty. The roadmap's items go into the
+   note as unticked lines under `## Tickets` (`### Module n` headings, each line
+   ending `%%m<n>/i<n>%%`); a line becomes a **Proposed** item in its Module, with
+   its acceptance criteria in the description, only when the owner ticks it
+   (owner's rule, 5 Dec: they pick what is built). The roadmap is kept in
+   `~\.vault-loop\builds\<system>.roadmap.json` for that
 3. a **Build plan** item (label `build-plan`) whose description is the summary,
    the repo, the order, and how to approve: "move to Approved; comment
    `auto-merge` to let PRs merge themselves"

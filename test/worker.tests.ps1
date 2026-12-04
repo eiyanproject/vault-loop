@@ -204,6 +204,99 @@ somewhere
   $out = & pwsh @wk 2>&1 | Out-String
   Check "empty queue: says so" ($out -match 'Queue empty')
 
+  # --- a "## Tickets" list: each ticked line is its own item ----------------------------
+  function Enq([string]$kind, [string]$ref) {
+    Invoke-RestMethod -Method Post "$($n8n.Url)/_enqueue" -ContentType 'application/json' -Body (@{ kind = $kind; ref = $ref } | ConvertTo-Json) | Out-Null
+  }
+  function LastJob([string]$ref) { $a = Invoke-RestMethod "$($n8n.Url)/_jobs"; @($a | Where-Object ref -eq $ref)[-1] }
+  function ItemsLike([string]$ident, [string]$like) { @(@((Invoke-RestMethod "$($plane.Url)/_dump").projects | Where-Object identifier -eq $ident)[0].issues | Where-Object external_id -like $like) }
+  function TickLine([string]$rel, [string]$text) {
+    $p = Join-Path $vault $rel
+    [System.IO.File]::WriteAllText($p, ([System.IO.File]::ReadAllText($p) -replace "(?m)^- \[ \] $([regex]::Escape($text))", "- [x] $text"), [System.Text.UTF8Encoding]::new($false))
+  }
+  Write-Note 'Improvements/List.md' @'
+---
+type: improvement
+status: ready
+priority: should
+systems: [alpha, beta]
+---
+# Small fixes
+
+Context for all of them.
+
+## Tickets
+
+- [x] Rotate the <old> key
+- [ ] Add a health check
+
+## Notes
+
+kept below
+'@
+  Enq 'triage' 'Improvements/List.md'
+  $out = & pwsh @wk 2>&1 | Out-String
+  $ia = ItemsLike 'ALP' 'Improvements/List.md#alpha#*'; $ib = ItemsLike 'BET' 'Improvements/List.md#beta#*'
+  Check "tickets: a ticked line -> one item per system, named after the line" ($ia.Count -eq 1 -and $ib.Count -eq 1 -and
+    $ia[0].name -eq 'Rotate the <old> key' -and $ia[0].priority -eq 'medium' -and $ia[0].external_source -eq 'vault-loop')
+  Check "tickets: the whole note is not a ticket, the unticked line has no item" (
+    (ItemsLike 'ALP' 'Improvements/List.md#alpha').Count -eq 0 -and (ItemsLike 'ALP' '*List.md*').Count -eq 1)
+  Check "tickets: description = the line and the note, not the other lines" ($ia[0].description_html -match 'Task: Rotate the &lt;old&gt; key' -and
+    $ia[0].description_html -match 'Context for all of them' -and $ia[0].description_html -match 'kept below' -and $ia[0].description_html -notmatch 'health check')
+  $n = Note 'Improvements/List.md'
+  $ka = "ALP-$($ia[0].sequence_id)"; $kb = "BET-$($ib[0].sequence_id)"
+  Check "tickets: the line links its items, note queued, plane: lists them" (
+    $n -match "(?m)^- \[x\] Rotate the <old> key → \[$ka\]\(https://plane.example.test/ws/browse/$ka/\), \[$kb\]\(https://plane.example.test/ws/browse/$kb/\)$" -and
+    $n -match '(?m)^- \[ \] Add a health check$' -and $n -match '(?m)^status: queued$' -and $n -match "(?m)^plane: \[$ka, $kb\]$" -and
+    $n -match 'tickets in Plane:' -and $n -match '## Notes\n\nkept below')
+
+  # Ticked later, while queued: the next sync makes just that one.
+  TickLine 'Improvements/List.md' 'Add a health check'
+  Enq 'triage' 'Improvements/List.md'
+  $out = & pwsh @wk 2>&1 | Out-String
+  $n = Note 'Improvements/List.md'
+  Check "tickets: a line ticked later while queued -> its own items, the first ones not made again" (
+    (ItemsLike 'ALP' 'Improvements/List.md#alpha#*').Count -eq 2 -and (ItemsLike 'BET' 'Improvements/List.md#beta#*').Count -eq 2 -and
+    $n -match '(?m)^- \[x\] Add a health check → \[ALP-\d+\]' -and $n -match '(?m)^status: queued$' -and
+    ([regex]::Matches($n, 'Rotate the <old> key →')).Count -eq 1)
+  Enq 'triage' 'Improvements/List.md'
+  $out = & pwsh @wk 2>&1 | Out-String
+  Check "tickets: synced again with nothing new -> nothing made, note unchanged" ((LastJob 'Improvements/List.md').detail -match 'no new ticked lines' -and
+    (Note 'Improvements/List.md') -eq $n)
+
+  # A crash after making the item, before writing the note: the retry links the same item.
+  $p = Join-Path $vault 'Improvements/List.md'
+  [System.IO.File]::WriteAllText($p, ([System.IO.File]::ReadAllText($p) -replace '(?m)^(- \[x\] Add a health check) → .*$', '$1'), [System.Text.UTF8Encoding]::new($false))
+  Enq 'triage' 'Improvements/List.md'
+  $out = & pwsh @wk 2>&1 | Out-String
+  Check "tickets: retry after a crash -> no second item, the line links the first" ((ItemsLike 'ALP' 'Improvements/List.md#alpha#*').Count -eq 2 -and
+    (Note 'Improvements/List.md') -match '(?m)^- \[x\] Add a health check → \[ALP-\d+\]')
+
+  # Ready with nothing ticked: queued, told to tick.
+  Write-Note 'Housekeeping/Empty list.md' "---`ntype: housekeeping`nstatus: ready`nsystems: [alpha]`n---`n# Later`n`n## Tickets`n`n- [ ] one`n"
+  Enq 'triage' 'Housekeeping/Empty list.md'
+  $out = & pwsh @wk 2>&1 | Out-String
+  $n = Note 'Housekeeping/Empty list.md'
+  Check "tickets: ready with nothing ticked -> queued, says to tick, no item" ($n -match '(?m)^status: queued$' -and $n -match 'no ticked lines under ## Tickets yet' -and
+    (ItemsLike 'ALP' 'Housekeeping/Empty list.md*').Count -eq 0)
+  # The scan finds a queued list with a ticked line no sync event reported.
+  TickLine 'Housekeeping/Empty list.md' 'one'
+  Enq 'scan' 'ready'
+  $out = & pwsh @wk 2>&1 | Out-String
+  Check "tickets: the scan picks up a ticked line in a queued note" ((ItemsLike 'ALP' 'Housekeeping/Empty list.md#alpha#*').Count -eq 1 -and
+    (Note 'Housekeeping/Empty list.md') -match '(?m)^- \[x\] one → \[ALP-\d+\]')
+  # Not ready and never queued: a ticked line does nothing.
+  Write-Note 'Housekeeping/Open list.md' "---`ntype: housekeeping`nstatus: open`nsystems: [alpha]`n---`n# Open`n`n## Tickets`n`n- [x] early`n"
+  Enq 'triage' 'Housekeeping/Open list.md'
+  $out = & pwsh @wk 2>&1 | Out-String
+  Check "tickets: an open note's ticked line does nothing" ((ItemsLike 'ALP' 'Housekeeping/Open list.md*').Count -eq 0 -and (LastJob 'Housekeeping/Open list.md').detail -match 'not ready')
+  # Checkboxes without a "## Tickets" heading are steps of one ticket, as before.
+  Write-Note 'Housekeeping/Steps.md' "---`ntype: housekeeping`nstatus: ready`nsystems: [alpha]`n---`n# Push it`n`n- [ ] git push`n- [x] update`n"
+  Enq 'triage' 'Housekeeping/Steps.md'
+  $out = & pwsh @wk 2>&1 | Out-String
+  Check "checkboxes without ## Tickets -> one ticket for the note, as before" ((ItemsLike 'ALP' 'Housekeeping/Steps.md#alpha').Count -eq 1 -and
+    (ItemsLike 'ALP' 'Housekeeping/Steps.md#alpha#*').Count -eq 0 -and (Note 'Housekeeping/Steps.md') -notmatch '→')
+
   # --- a wrong worker token is an error, not a silent no-op ---------------------------
   Set-Content -Path (Join-Path $cfgDir 'worker-token') -Value 'wrong' -NoNewline
   $out = & pwsh @wk 2>&1 | Out-String

@@ -123,25 +123,25 @@ kept
   Check "plan: modules in roadmap order" ((@($nb.modules | ForEach-Object name) -join '|') -eq 'Phase 1 - one keyword|Phase 2 - many keywords')
   $bySeq = @{}; foreach ($i in $nb.issues) { $bySeq[[int]$i.sequence_id] = $i }
   $m1 = @($nb.modules)[0]; $m2 = @($nb.modules)[1]
-  $items = @($bySeq[2], $bySeq[3], $bySeq[4])
-  Check "plan: items in Proposed, in order, each in its module with Requirements line" (
-    (@($items | ForEach-Object name) -join '|') -eq 'Fetch one source|Show the page|Add keywords' -and
-    @($items | Where-Object { $st[$_.state] -ne 'Proposed' }).Count -eq 0 -and
-    (@($m1.issue_ids) -join ',') -eq "$($bySeq[2].id),$($bySeq[3].id)" -and @($m2.issue_ids)[0] -eq $bySeq[4].id -and
-    $bySeq[3].description_html -match 'Requirements: OBS-01, REL-01' -and $bySeq[2].description_html -match 'the feed is parsed' -and
-    $bySeq[2].description_html -match 'Module goal: One keyword from one source\.' -and $bySeq[4].description_html -match 'Requirements: REL-01')
+  Check "plan: no roadmap item in Plane until its line is ticked" (@($nb.issues).Count -eq 3 -and @($m1.issue_ids).Count -eq 0 -and
+    -not @($nb.issues | Where-Object { "$($_.external_id)" -match '/m\d+/i\d+$' }).Count)
   $bp = $bySeq[1]
-  Check "plan: Build plan item labelled build-plan" ($bp.name -match 'Build plan' -and @($bp.labels) -contains $lb['build-plan'] -and $bp.priority -eq 'medium' -and
+  Check "plan: Build plan item labelled build-plan, lists the items and points at the note" ($bp.name -match 'Build plan' -and @($bp.labels) -contains $lb['build-plan'] -and $bp.priority -eq 'medium' -and
     $bp.description_html -match 'Repo: o/news-bulletin \(public\)' -and $bp.description_html -match 'A keyword news magazine' -and
     $bp.description_html -match 'BAK-01' -and $bp.description_html -match 'Approved' -and $bp.description_html -match 'auto-merge' -and
-    $bp.description_html -match 'NB-2' -and $bp.description_html -match 'NB-4')
-  $dec = $bySeq[5]
+    $bp.description_html -match 'Fetch one source' -and $bp.description_html -match 'Add keywords' -and $bp.description_html -match '## Tickets')
+  $dec = $bySeq[2]
   Check "plan: decisions in Needs you labelled decision" ($dec.name -eq 'Pick the name' -and $st[$dec.state] -eq 'Needs you' -and @($dec.labels) -contains $lb['decision'] -and
     $dec.description_html -match 'What is it called\?' -and $dec.description_html -match 'Digest' -and $dec.description_html -match 'Blocks module: 2')
-  $gate = $bySeq[6]
-  Check "plan: Deploy + Release gate last, in Needs you, labelled release-gate, with the gate checklist" ($gate.name -eq 'Deploy + Release gate' -and $st[$gate.state] -eq 'Needs you' -and
+  $gate = $bySeq[3]
+  Check "plan: Deploy + Release gate in the last module, in Needs you, labelled release-gate, with the gate checklist" ($gate.name -eq 'Deploy + Release gate' -and $st[$gate.state] -eq 'Needs you' -and
     @($gate.labels) -contains $lb['release-gate'] -and
-    @($m2.issue_ids)[-1] -eq $gate.id -and $gate.description_html -match 'backups tested' -and $gate.description_html -match 'restore tested' -and @($nb.issues).Count -eq 6)
+    (@($m2.issue_ids) -join ',') -eq $gate.id -and $gate.description_html -match 'backups tested' -and $gate.description_html -match 'restore tested')
+  $n = Note 'Wishlist/News.md'
+  Check "plan: the roadmap is in the note under ## Tickets, unticked, by module" (
+    $n -match "(?s)## Tickets\n\nTick a line.*?\n\n### Module 1: Phase 1 - one keyword\n\n- \[ \] Fetch one source %%m1/i1%%\n- \[ \] Show the page %%m1/i2%%\n\n### Module 2: Phase 2 - many keywords\n\n- \[ \] Add keywords %%m2/i1%%\n\n## Loop" -and
+    $n -match 'Keywords in, a magazine out\.\n\n## Tickets')
+  Check "plan: the roadmap is kept on the PC for the ticked lines" ((Get-Content -Raw (Join-Path $cfgDir 'builds\news.roadmap.json') | ConvertFrom-Json).identifier -eq 'NB')
   $reg = [System.IO.File]::ReadAllText((Join-Path $vault 'Systems.md'))
   Check "plan: registry row added (Repo -)" ($reg -match '(?m)^\| alpha \|' -and $reg -match '(?m)^\| news \| News Bulletin \| - \| `NB` \| News Bulletin \|$' -and
     $reg -match '\|\n\n## Other notes\n\nkept')
@@ -159,6 +159,37 @@ kept
     $pr -match '/vault' -and $pr -notmatch [regex]::Escape($claudeToken))
   $stJ = if (Test-Path (Join-Path $cfgDir 'state.json')) { Get-Content -Raw (Join-Path $cfgDir 'state.json') | ConvertFrom-Json } else { @{} }
   Check "plan: counts as a coding start" (@($stJ.codingStarts | Where-Object { $_ }).Count -eq 1)
+
+  # --- ticking roadmap lines makes the items, in roadmap order whatever the tick order ---
+  function Tick([string]$ref, [string]$pattern) {
+    $p = Join-Path $vault $ref
+    [System.IO.File]::WriteAllText($p, ([System.IO.File]::ReadAllText($p) -replace "(?m)^- \[ \] ($pattern)", '- [x] $1'), $u8)
+  }
+  $planCalls = @(Calls | Where-Object step -eq 'plan').Count
+  Tick 'Wishlist/News.md' 'Show the page'; Triage 'Wishlist/News.md'
+  $out = Run $good
+  Tick 'Wishlist/News.md' 'Fetch one source'; Tick 'Wishlist/News.md' 'Add keywords'; Triage 'Wishlist/News.md'
+  $out = Run $good
+  $nb = Proj 'NB'
+  $bySeq = @{}; foreach ($i in $nb.issues) { $bySeq[[int]$i.sequence_id] = $i }
+  $m1 = @($nb.modules)[0]; $m2 = @($nb.modules)[1]
+  Check "tick: each ticked line -> one Proposed item in its module, from the roadmap" (@($nb.issues).Count -eq 6 -and
+    $bySeq[4].name -eq 'Show the page' -and $bySeq[5].name -eq 'Fetch one source' -and $bySeq[6].name -eq 'Add keywords' -and
+    @(4, 5, 6 | Where-Object { $st[$bySeq[$_].state] -ne 'Proposed' }).Count -eq 0 -and
+    @($m1.issue_ids) -contains $bySeq[4].id -and @($m1.issue_ids) -contains $bySeq[5].id -and @($m2.issue_ids) -contains $bySeq[6].id -and
+    $bySeq[4].description_html -match 'Requirements: OBS-01, REL-01' -and $bySeq[5].description_html -match 'the feed is parsed' -and
+    $bySeq[5].description_html -match 'Module goal: One keyword from one source\.' -and $bySeq[6].description_html -match 'Requirements: REL-01' -and
+    $bySeq[5].external_source -eq 'vault-loop-build' -and $bySeq[5].external_id -eq 'NB/m1/i1')
+  $n = Note 'Wishlist/News.md'
+  Check "tick: the lines link their items, the note lists them, no Claude run" (
+    $n -match '(?m)^- \[x\] Show the page %%m1/i2%% → \[NB-4\]\(https://plane.example.test/ws/browse/NB-4/\)$' -and
+    $n -match '(?m)^- \[x\] Fetch one source %%m1/i1%% → \[NB-5\]\(' -and $n -match '(?m)^- \[x\] Add keywords %%m2/i1%% → \[NB-6\]\(' -and
+    $n -match '(?m)^plane: \[NB-1, NB-4, NB-5, NB-6\]$' -and $n -match 'tickets in Plane: \[NB-4\]' -and $n -match '(?m)^status: queued$' -and
+    @(Calls | Where-Object step -eq 'plan').Count -eq $planCalls)
+  Triage 'Wishlist/News.md'
+  $out = Run $good
+  Check "tick: synced again with nothing new -> nothing made" (@((Proj 'NB').issues).Count -eq 6 -and
+    @(Jobs | Where-Object ref -eq 'Wishlist/News.md')[-1].detail -match 'no new ticked lines')
 
   . (Join-Path $root 'pc\loop-common.ps1')
   $dupErr = try { Add-RegistryRow (Join-Path $vault 'Systems.md') @{ System = 'news'; Name = 'Again'; 'Plane project' = '`NB2`'; Repo = '-'; Vault = '-' }; '' } catch { "$($_.Exception.Message)" }
@@ -229,7 +260,7 @@ kept
   SetReady 'Wishlist/Denied.md'; Triage 'Wishlist/Denied.md'
   $out = Run (Fixture 'other' ((Roadmap) | ForEach-Object { $_.identifier = 'OTHER'; $_ }))
   $den = Proj 'DEN'
-  Check "plan: 403 then ready -> continues with the saved plan, no second Claude run" ($den -and @($den.issues).Count -eq 6 -and -not (Proj 'OTHER') -and
+  Check "plan: 403 then ready -> continues with the saved plan, no second Claude run" ($den -and @($den.issues).Count -eq 3 -and -not (Proj 'OTHER') -and
     @(Calls | Where-Object step -eq 'plan').Count -eq $planCalls -and (Note 'Wishlist/Denied.md') -match '(?m)^status: queued$' -and
     -not (Test-Path (Join-Path $cfgDir 'builds\denied.json')))
 
@@ -245,7 +276,7 @@ kept
   $jH = @(Jobs | Where-Object ref -eq 'Wishlist/Half.md')[0]
   Check "plan: Plane fails part-way -> job failed, project kept, note says where it stopped and how to continue" ($jH.status -eq 'failed' -and (Proj 'HALF') -and
     $n -match '(?m)^status: open$' -and
-    $n -match "needs you: creating HALF in Plane stopped while linking module 1's items; what was made is kept - set this note to ready to continue where it stopped \(same plan, no new Claude run\)\. Error: .*HTTP 500")
+    $n -match "needs you: creating HALF in Plane stopped while adding the Deploy \+ Release gate; what was made is kept - set this note to ready to continue where it stopped \(same plan, no new Claude run\)\. Error: .*HTTP 500")
   Check "plan: Plane fails part-way -> alert Plan stopped" ((Alerts 'Plan stopped: Half').Count -eq 1)
   $planCalls = @(Calls | Where-Object step -eq 'plan').Count
   Remove-Item (Join-Path $cfgDir 'state.json') -ErrorAction SilentlyContinue
@@ -263,19 +294,18 @@ kept
   $hp = Proj 'HALF'
   $hSeq = @{}; foreach ($i in $hp.issues) { $hSeq[[int]$i.sequence_id] = $i }
   $hm = @($hp.modules)
-  $hItems = @($hp.issues | Where-Object { $_.external_source -eq 'vault-loop-build' -and $_.external_id -match '/m\d+/i\d+$' })
-  Check "plan: continue -> the half project is finished, nothing duplicated, items in order" ($halfBefore -ge 2 -and @($hp.issues).Count -eq 6 -and
+  $hGate = @($hp.issues | Where-Object name -eq 'Deploy + Release gate')
+  Check "plan: continue -> the half project is finished, nothing duplicated" ($halfBefore -ge 2 -and @($hp.issues).Count -eq 3 -and
     $hm.Count -eq 2 -and (@($hm | ForEach-Object name) -join '|') -eq 'Phase 1 - one keyword|Phase 2 - many keywords' -and
-    (@($hItems | Sort-Object { [int]$_.sequence_id } | ForEach-Object name) -join '|') -eq 'Fetch one source|Show the page|Add keywords' -and
-    @($hm[0].issue_ids).Count -eq 2 -and @($hm[1].issue_ids).Count -eq 2 -and @($hp.issues | Where-Object name -eq 'Deploy + Release gate').Count -eq 1 -and
-    @($hm[1].issue_ids)[-1] -eq @($hp.issues | Where-Object name -eq 'Deploy + Release gate')[0].id)
+    $hGate.Count -eq 1 -and @($hm[0].issue_ids).Count -eq 0 -and (@($hm[1].issue_ids) -join ',') -eq $hGate[0].id)
   $n = Note 'Wishlist/Half.md'
   Check "plan: continue -> no Claude run, no cap use, note queued, registry row, saved plan removed" (
     @(Calls | Where-Object step -eq 'plan').Count -eq $planCalls -and -not (Proj 'OTHER') -and
     (StartsNow) -eq $starts -and
     $n -match '(?m)^status: queued$' -and $n -match 'continued after the earlier stop' -and (Alerts 'Plan ready: News Bulletin').Count -ge 2 -and
     [System.IO.File]::ReadAllText((Join-Path $vault 'Systems.md')) -match '(?m)^\| half \| News Bulletin \| - \| `HALF` \|' -and
-    -not (Test-Path (Join-Path $cfgDir 'builds\half.json')))
+    -not (Test-Path (Join-Path $cfgDir 'builds\half.json')) -and (Test-Path (Join-Path $cfgDir 'builds\half.roadmap.json')) -and
+    ([regex]::Matches($n, '%%m1/i1%%')).Count -eq 1)
   Check "plan: build items are not read as linked to a ticket note" (@($hp.issues | Where-Object { $_.external_source -eq 'vault-loop' }).Count -eq 1)
 
   # --- Phase 5 task 5: approving the Build plan creates the repo, once ---------------------
@@ -347,7 +377,7 @@ kept
     $null -eq (Get-Build (Proj 'ALP')) -and (@(Get-ItemLabels $np $bpi) -join ',') -eq 'build-plan')
 
   # --- Phase 5 task 6: decision items are answered by comment ------------------------------
-  function DecItem { $p = Proj 'NB'; @($p.issues | Where-Object sequence_id -eq 5)[0] }
+  function DecItem { $p = Proj 'NB'; @($p.issues | Where-Object sequence_id -eq 2)[0] }
   function DecState { $p = Proj 'NB'; $i = DecItem; @($p.states | Where-Object id -eq $i.state)[0].name }
   function DecComments { $p = Proj 'NB'; @((Api5 GET "/projects/$($p.id)/issues/$((DecItem).id)/comments/").results) }
   function ApproveDecision {
@@ -361,7 +391,7 @@ kept
   $cm = [System.Net.WebUtility]::HtmlDecode((DecComments | ForEach-Object { $_.comment_html }) -join ' ')
   Check "decision: approved with no owner comment -> Needs you `"answer in a comment first`"" (
     (DecState) -eq 'Needs you' -and $cm -match 'vault-loop: answer in a comment first, then move this to Approved' -and
-    (Alerts 'Needs you: NB-5').Count -eq 1 -and @(Calls).Count -eq $callsBefore)
+    (Alerts 'Needs you: NB-2').Count -eq 1 -and @(Calls).Count -eq $callsBefore)
 
   $np = Proj 'NB'
   foreach ($t in '<p>Maybe Bulletin</p>', '<p>Go with <b>Digest</b> &amp; ship</p>') {
@@ -374,7 +404,7 @@ kept
 
   $b = Get-Build (Proj 'NB')
   $ans = @(Get-DecisionAnswers $b)
-  Check "decision: answer is the owner's latest comment" ($ans.Count -eq 1 -and $ans[0].Key -eq 'NB-5' -and $ans[0].Answer -eq 'Go with Digest & ship' -and
+  Check "decision: answer is the owner's latest comment" ($ans.Count -eq 1 -and $ans[0].Key -eq 'NB-2' -and $ans[0].Answer -eq 'Go with Digest & ship' -and
     $ans[0].Question -match 'What is it called\?' -and $ans[0].Question -match 'Digest' -and $ans[0].Question -notmatch 'Blocks module' -and
     $ans[0].Question -notmatch 'Answer in a comment')
 
@@ -387,8 +417,8 @@ kept
   Check "decision: moved straight to Done -> left out of the answers" (@($hb.Decisions).Count -eq 1 -and @(Get-DecisionAnswers $hb).Count -eq 0)
 
   # --- Phase 5 task 7: build items in the coding run, proposed items, auto-merge -----------
-  # NB now: Build plan In review with the owner's auto-merge comment, NB-5 answered,
-  # NB-2/NB-3 in module 1, NB-4 and the gate NB-6 in module 2, repo o/news-bulletin.
+  # NB now: Build plan In review with the owner's auto-merge comment, NB-2 answered,
+  # NB-5/NB-4 in module 1, NB-6 and the gate NB-3 in module 2, repo o/news-bulletin.
   function NbItem([int]$seq) { @((Proj 'NB').issues | Where-Object sequence_id -eq $seq)[0] }
   function NbState([int]$seq) { $p = Proj 'NB'; $i = NbItem $seq; @($p.states | Where-Object id -eq $i.state)[0].name }
   function SetNbState([int]$seq, [string]$name) {
@@ -422,22 +452,22 @@ kept
   # The Release gate approved by mistake: never coded, back to Needs you, no cap used.
   $s = StateJson; $s.codingStarts = @(); PutState $s
   $callsBefore = @(Calls).Count
-  SetNbState 6 'Approved'; Enq 'plane-item' (NbItem 6).id
+  SetNbState 3 'Approved'; Enq 'plane-item' (NbItem 3).id
   $out = RunWorker 'ok'
-  $jg = @(Jobs | Where-Object { $_.ref -eq (NbItem 6).id -and $_.kind -eq 'plane-item' })[-1]
-  Check "release gate: Approved -> back to Needs you with the gate comment, no containers, no cap" ((NbState 6) -eq 'Needs you' -and
-    (NbComments 6) -match 'vault-loop: the Release gate is never coded - deploy, tick the checklist, then move it to Done' -and
+  $jg = @(Jobs | Where-Object { $_.ref -eq (NbItem 3).id -and $_.kind -eq 'plane-item' })[-1]
+  Check "release gate: Approved -> back to Needs you with the gate comment, no containers, no cap" ((NbState 3) -eq 'Needs you' -and
+    (NbComments 3) -match 'vault-loop: the Release gate is never coded - deploy, tick the checklist, then move it to Done' -and
     $jg.status -eq 'done' -and @(Calls).Count -eq $callsBefore -and @((StateJson).codingStarts | Where-Object { $_ }).Count -eq 0)
 
   # A: the prompt, 12 proposed items (10 kept), auto-merge merges in the same run.
   $long = 'L' * 250
   $prop = '[' + ((@("{`"name`": `"$long`", `"description`": `"Too long a name.`"}") + (2..12 | ForEach-Object { "{`"name`": `"Extra $_`", `"description`": `"More work $_.`"}" })) -join ',') + ']'
   $issuesBefore = @((Proj 'NB').issues).Count
-  $out = Code7 2 'ok' $prop
-  $pr2 = Prompt7 2
+  $out = Code7 5 'ok' $prop
+  $pr2 = Prompt7 5
   Check "build item: prompt has module goal, summary, answered decisions" (
     $pr2 -match 'One keyword from one source\.' -and $pr2 -match 'A keyword news magazine\.' -and $pr2 -match 'What is it called\?' -and
-    $pr2 -match 'Go with Digest & ship' -and $pr2 -match '/job/proposed\.json' -and $pr2 -match '/standards' -and $pr2 -match 'Work item NB-2')
+    $pr2 -match 'Go with Digest & ship' -and $pr2 -match '/job/proposed\.json' -and $pr2 -match '/standards' -and $pr2 -match 'Work item NB-5')
   Check "build item: prompt rule 2 sends ideas to /job/proposed.json, not Follow-ups in result.md" (
     $pr2 -match '(?m)^2\. Do only this work item\. Ideas outside it go in /job/proposed\.json' -and $pr2 -notmatch 'follow-ups')
   $newItems = @((Proj 'NB').issues | Where-Object { [int]$_.sequence_id -gt $issuesBefore })
@@ -446,64 +476,64 @@ kept
     $newItems.Count -eq 10 -and @($newItems | Where-Object { $pst[$_.state] -ne 'Proposed' }).Count -eq 0 -and
     @($newItems | Where-Object { InModule $_.id }).Count -eq 0 -and @($newItems | Where-Object { $_.name.Length -gt 200 }).Count -eq 0 -and
     $newItems[0].name.Length -eq 200 -and $newItems[1].description_html -match 'More work 2' -and
-    (NbComments 2) -match "NB-$($issuesBefore + 1)" -and (NbComments 2) -match "NB-$($issuesBefore + 10)")
-  $j2 = CodeJob 2
-  Check "auto-merge on: PR merged in the same run" ((NbState 2) -eq 'Done' -and (Merges7)[-1].pr -eq 'https://github.com/o/news-bulletin/pull/2' -and
-    $j2.status -eq 'done' -and $j2.detail -match 'PR https://github.com/o/news-bulletin/pull/2' -and (Alerts 'Merged: NB-2').Count -eq 1 -and
-    (NbComments 2) -match 'merged \(squash\)' -and -not (Pending).Contains((NbItem 2).id))
+    (NbComments 5) -match "NB-$($issuesBefore + 1)" -and (NbComments 5) -match "NB-$($issuesBefore + 10)")
+  $j2 = CodeJob 5
+  Check "auto-merge on: PR merged in the same run" ((NbState 5) -eq 'Done' -and (Merges7)[-1].pr -eq 'https://github.com/o/news-bulletin/pull/5' -and
+    $j2.status -eq 'done' -and $j2.detail -match 'PR https://github.com/o/news-bulletin/pull/5' -and (Alerts 'Merged: NB-5').Count -eq 1 -and
+    (NbComments 5) -match 'merged \(squash\)' -and -not (Pending).Contains((NbItem 5).id))
 
   # B: checks still running -> stays in Merge, pendingMerges keeps the first-seen time.
   $issuesBefore = @((Proj 'NB').issues).Count
   $t0 = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-  $out = Code7 3 'running' '{ not json'
-  $id3 = (NbItem 3).id
+  $out = Code7 4 'running' '{ not json'
+  $id3 = (NbItem 4).id
   $first3 = (Pending)[$id3]
-  Check "auto-merge on: running checks -> stays Merge, pendingMerges set" ((NbState 3) -eq 'Merge' -and $first3 -and [long]$first3 -ge $t0 - 5 -and
-    [long]$first3 -le $t0 + 120 -and (CodeJob 3).status -eq 'done' -and (Alerts 'Needs you: NB-3').Count -eq 0 -and (Merges7)[-1].pr -match '/pull/3$')
+  Check "auto-merge on: running checks -> stays Merge, pendingMerges set" ((NbState 4) -eq 'Merge' -and $first3 -and [long]$first3 -ge $t0 - 5 -and
+    [long]$first3 -le $t0 + 120 -and (CodeJob 4).status -eq 'done' -and (Alerts 'Needs you: NB-4').Count -eq 0 -and (Merges7)[-1].pr -match '/pull/4$')
   Check "build item: malformed proposed.json -> ignored" (@((Proj 'NB').issues).Count -eq $issuesBefore -and $out -match 'proposed\.json')
   # Plane's webhook for the worker's own move to Merge queues a plane-merge job: it waits too.
   Enq 'plane-merge' $id3
   $out = RunWorker 'running'
-  Check "auto-merge: the webhook's merge job for a pending item waits too, first-seen kept" ((NbState 3) -eq 'Merge' -and
-    "$((Pending)[$id3])" -eq "$first3" -and (Alerts 'Needs you: NB-3').Count -eq 0)
+  Check "auto-merge: the webhook's merge job for a pending item waits too, first-seen kept" ((NbState 4) -eq 'Merge' -and
+    "$((Pending)[$id3])" -eq "$first3" -and (Alerts 'Needs you: NB-4').Count -eq 0)
   Enq 'plane-merge' $id3
   $out = RunWorker 'ok'
-  Check "auto-merge: checks finish -> merged, pendingMerges cleared" ((NbState 3) -eq 'Done' -and -not (Pending).Contains($id3))
+  Check "auto-merge: checks finish -> merged, pendingMerges cleared" ((NbState 4) -eq 'Done' -and -not (Pending).Contains($id3))
 
   # B2: CI has not registered any check yet (empty rollup) but the repo has workflows: an
   # auto-merge waits instead of merging at once.
-  $out = Code7 3 'nochecks' $null
+  $out = Code7 4 'nochecks' $null
   $lm = [System.IO.File]::ReadAllText((Join-Path $dockerRoot 'last-merge.sh'))
-  Check "auto-merge: empty rollup with workflows -> waits in Merge, pending set" ((NbState 3) -eq 'Merge' -and (Pending).Contains($id3) -and
-    (Merges7)[-1].auto -eq '1' -and (Alerts 'Needs you: NB-3').Count -eq 0)
+  Check "auto-merge: empty rollup with workflows -> waits in Merge, pending set" ((NbState 4) -eq 'Merge' -and (Pending).Contains($id3) -and
+    (Merges7)[-1].auto -eq '1' -and (Alerts 'Needs you: NB-4').Count -eq 0)
   Check "merge script: an empty rollup waits (exit 8) only in auto mode and only when the repo has workflows" (
     $lm -match 'statusCheckRollup \| length' -and $lm -match [regex]::Escape('gh api "repos/$REPO/actions/workflows" --jq .total_count') -and
     $lm -match '-n "\$AUTO"' -and $lm -match 'exit 8')
   Enq 'plane-merge' $id3
   $out = RunWorker 'ok'
-  Check "auto-merge: checks registered and passed -> merged" ((NbState 3) -eq 'Done' -and -not (Pending).Contains($id3))
+  Check "auto-merge: checks registered and passed -> merged" ((NbState 4) -eq 'Done' -and -not (Pending).Contains($id3))
 
   # C: pending since more than 2 hours -> Needs you.
-  $id4 = (NbItem 4).id
+  $id4 = (NbItem 6).id
   $s = StateJson; $s.pendingMerges = @{ $id4 = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 7300 }; PutState $s
-  $out = Code7 4 'running' $null
-  Check "auto-merge: pending > 2h -> Needs you" ((NbState 4) -eq 'Needs you' -and (NbComments 4) -match 'checks still running after 2 hours' -and
-    -not (Pending).Contains($id4) -and (Alerts 'Needs you: NB-4').Count -eq 1)
+  $out = Code7 6 'running' $null
+  Check "auto-merge: pending > 2h -> Needs you" ((NbState 6) -eq 'Needs you' -and (NbComments 6) -match 'checks still running after 2 hours' -and
+    -not (Pending).Contains($id4) -and (Alerts 'Needs you: NB-6').Count -eq 1)
 
   # D: a failed check -> Needs you.
-  $out = Code7 4 'checks' $null
-  Check "auto-merge on: failed checks -> Needs you" ((NbState 4) -eq 'Needs you' -and (NbComments 4) -match 'check\(s\) failed' -and
-    -not (Pending).Contains($id4) -and (Alerts 'Needs you: NB-4').Count -eq 2)
+  $out = Code7 6 'checks' $null
+  Check "auto-merge on: failed checks -> Needs you" ((NbState 6) -eq 'Needs you' -and (NbComments 6) -match 'check\(s\) failed' -and
+    -not (Pending).Contains($id4) -and (Alerts 'Needs you: NB-6').Count -eq 2)
 
   # D2: the merge went through, but clearing its pendingMerges entry fails (state.json can't
   # be written): the item is still Done, never Needs you.
-  SetNbState 4 'Merge'
+  SetNbState 6 'Merge'
   $s = StateJson; $s.pendingMerges = @{ $id4 = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }; PutState $s
   $mergesD2 = @(Merges7).Count
   Set-ItemProperty -LiteralPath $statePath -Name IsReadOnly -Value $true
   try { Enq 'plane-merge' $id4; $out = RunWorker 'ok' } finally { Set-ItemProperty -LiteralPath $statePath -Name IsReadOnly -Value $false }
-  Check "auto-merge: merged but the pending entry can't be cleared -> still Done, logged, no Needs you" ((NbState 4) -eq 'Done' -and
-    @(Merges7).Count -eq $mergesD2 + 1 -and $out -match 'could not clear the pending merge' -and (Alerts 'Needs you: NB-4').Count -eq 2)
+  Check "auto-merge: merged but the pending entry can't be cleared -> still Done, logged, no Needs you" ((NbState 6) -eq 'Done' -and
+    @(Merges7).Count -eq $mergesD2 + 1 -and $out -match 'could not clear the pending merge' -and (Alerts 'Needs you: NB-6').Count -eq 2)
   $s = StateJson; $s.pendingMerges = @{}; PutState $s
 
   # E: an item with no Module in a build project is an ordinary item.
@@ -517,29 +547,29 @@ kept
   # F (Review Focus 3): the owner deletes the auto-merge comment -> the next PR waits In review.
   $np = Proj 'NB'
   Invoke-RestMethod -Method Post "$($plane.Url)/_uncomment" -ContentType 'application/json' -Body (@{ project = $np.id; issue = (NbItem 1).id; created_by = 'u-owner' } | ConvertTo-Json) | Out-Null
-  $out = Code7 4 'ok' $null
-  Check "auto-merge comment deleted -> next PR waits In review" ((NbState 4) -eq 'In review' -and @(Merges7).Count -eq $mergesBefore -and
-    (CodeJob 4).detail -match 'PR https://github.com/o/news-bulletin/pull/4')
+  $out = Code7 6 'ok' $null
+  Check "auto-merge comment deleted -> next PR waits In review" ((NbState 6) -eq 'In review' -and @(Merges7).Count -eq $mergesBefore -and
+    (CodeJob 6).detail -match 'PR https://github.com/o/news-bulletin/pull/6')
 
   # F2: auto-merge turned off (comment deleted) while a merge is pending: back to In review,
   # not merged. A pending entry for an item that was deleted from Plane is cleared too.
-  SetNbState 4 'Merge'
+  SetNbState 6 'Merge'
   $s = StateJson; $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $s.pendingMerges = @{ $id4 = $now; 'gone-item' = $now }; PutState $s
   $mergesF2 = @(Merges7).Count
   $out = RunWorker 'ok'
-  Check "auto-merge off while pending -> In review with a comment, not merged, entry cleared" ((NbState 4) -eq 'In review' -and
-    @(Merges7).Count -eq $mergesF2 -and (NbComments 4) -match 'vault-loop: auto-merge is off for this build - review it and move it to Merge' -and
+  Check "auto-merge off while pending -> In review with a comment, not merged, entry cleared" ((NbState 6) -eq 'In review' -and
+    @(Merges7).Count -eq $mergesF2 -and (NbComments 6) -match 'vault-loop: auto-merge is off for this build - review it and move it to Merge' -and
     -not (Pending).Contains($id4))
   Check "pending merge of a deleted item -> entry cleared" (-not (Pending).Contains('gone-item'))
 
   # G: the owner's own move to Merge keeps today's behaviour.
-  SetNbState 4 'Merge'; Enq 'plane-merge' $id4
+  SetNbState 6 'Merge'; Enq 'plane-merge' $id4
   $out = RunWorker 'running'
-  Check "owner's own Merge with running checks -> Needs you (unchanged)" ((NbState 4) -eq 'Needs you' -and (NbComments 4) -match 'still running: move it to Merge again' -and
-    -not (Pending).Contains($id4) -and (Alerts 'Needs you: NB-4').Count -eq 3)
-  SetNbState 4 'Merge'; Enq 'plane-merge' $id4
+  Check "owner's own Merge with running checks -> Needs you (unchanged)" ((NbState 6) -eq 'Needs you' -and (NbComments 6) -match 'still running: move it to Merge again' -and
+    -not (Pending).Contains($id4) -and (Alerts 'Needs you: NB-6').Count -eq 3)
+  SetNbState 6 'Merge'; Enq 'plane-merge' $id4
   $out = RunWorker 'nochecks'
-  Check "owner's own Merge with an empty rollup -> merged as before (no AUTO)" ((NbState 4) -eq 'Done' -and (Merges7)[-1].auto -eq '' -and
+  Check "owner's own Merge with an empty rollup -> merged as before (no AUTO)" ((NbState 6) -eq 'Done' -and (Merges7)[-1].auto -eq '' -and
     (Merges7)[-1].scenario -eq 'nochecks')
 
   # H: reading the build fails (Plane 500 once). A build item takes the Needs-you path, no
@@ -550,10 +580,10 @@ kept
   $s = StateJson; $s.lastPlanDay = (Get-Date).ToString('yyyy-MM-dd'); PutState $s   # no planner run reads Plane first
   $fetches = @(Calls | Where-Object step -eq 'fetch').Count
   FailGet "/projects/$((Proj 'NB').id)/modules/"
-  $out = Code7 2 'ok' $null
-  Check "Get-Build fails for a build item -> Needs you (coding run failed), alert, no container" ((NbState 2) -eq 'Needs you' -and
-    (NbComments 2) -match 'vault-loop: the coding run failed: .*HTTP 500' -and (CodeJob 2).status -eq 'failed' -and
-    @(Calls | Where-Object step -eq 'fetch').Count -eq $fetches -and (Alerts 'Coding failed: NB-2').Count -eq 1)
+  $out = Code7 5 'ok' $null
+  Check "Get-Build fails for a build item -> Needs you (coding run failed), alert, no container" ((NbState 5) -eq 'Needs you' -and
+    (NbComments 5) -match 'vault-loop: the coding run failed: .*HTTP 500' -and (CodeJob 5).status -eq 'failed' -and
+    @(Calls | Where-Object step -eq 'fetch').Count -eq $fetches -and (Alerts 'Coding failed: NB-5').Count -eq 1)
   $alp = Proj 'ALP'
   $ai = Api5 POST "/projects/$($alp.id)/issues/" @{ name = 'Alpha tweak'; state = @($alp.states | Where-Object name -eq 'Approved')[0].id }
   Enq 'plane-item' $ai.id
@@ -575,33 +605,33 @@ kept
   $logDir = Join-Path $cfgDir 'logs'; New-Item -ItemType Directory -Force -Path $logDir | Out-Null
   $cfg = [pscustomobject]@{ vault = $vault; planeWebUrl = 'https://plane.example.test'; workspace = 'ws' }
   $registryPath = Join-Path $vault 'Systems.md'   # Get-Builds reads the registry's projects
-  # NB: module 1 = NB-2, NB-3; module 2 = NB-4 and the gate NB-6; NB-5 is the decision (blocks module 2).
+  # NB: module 1 = NB-5, NB-4; module 2 = NB-6 and the gate NB-3; NB-2 is the decision (blocks module 2).
   function SetAll([string]$s2, [string]$s3, [string]$s4, [string]$dec, [string]$gate, [string]$plan = 'In review') {
-    SetNbState 2 $s2; SetNbState 3 $s3; SetNbState 4 $s4; SetNbState 5 $dec; SetNbState 6 $gate; SetNbState 1 $plan
+    SetNbState 5 $s2; SetNbState 4 $s3; SetNbState 6 $s4; SetNbState 2 $dec; SetNbState 3 $gate; SetNbState 1 $plan
   }
   function Next($stop = @()) { $x = Get-BuildNext (Get-Build (Proj 'NB')) ([string[]]@($stop)); if ($x) { "NB-$($x.sequence_id)" } else { $null } }
 
   SetAll 'Proposed' 'Proposed' 'Proposed' 'Done' 'Needs you'
-  Check "chain: item 2 not eligible until item 1 Done" ((Next) -eq 'NB-2')
-  SetNbState 2 'Approved'
-  Check "chain: an Approved first item is returned (already started)" ((Next) -eq 'NB-2')
+  Check "chain: item 2 not eligible until item 1 Done" ((Next) -eq 'NB-5')
+  SetNbState 5 'Approved'
+  Check "chain: an Approved first item is returned (already started)" ((Next) -eq 'NB-5')
   foreach ($busy in 'Agent working', 'In review', 'Merge') {
-    SetNbState 2 $busy
+    SetNbState 5 $busy
     Check "chain: first item in $busy -> one at a time, nothing returned" ($null -eq (Next))
   }
   SetAll 'Done' 'Proposed' 'Proposed' 'Done' 'Needs you'
-  Check "chain: item 1 Done -> item 2 next, never item 3 ahead of it" ((Next) -eq 'NB-3')
+  Check "chain: item 1 Done -> item 2 next, never item 3 ahead of it" ((Next) -eq 'NB-4')
   SetAll 'Done' 'Done' 'Proposed' 'Done' 'Needs you'
-  Check "chain: module 2 follows module 1" ((Next) -eq 'NB-4')
+  Check "chain: module 2 follows module 1" ((Next) -eq 'NB-6')
 
   SetAll 'Done' 'Proposed' 'Proposed' 'Needs you' 'Needs you'
-  Check "chain: blocking decision holds its module only (module 1 still runs)" ((Next) -eq 'NB-3')
+  Check "chain: blocking decision holds its module only (module 1 still runs)" ((Next) -eq 'NB-4')
   SetAll 'Done' 'Done' 'Proposed' 'Needs you' 'Needs you'
   Check "chain: blocking decision not Done -> its module waits" ($null -eq (Next))
-  SetNbState 5 'Approved'
+  SetNbState 2 'Approved'
   Check "chain: decision Approved but not Done still blocks" ($null -eq (Next))
-  SetNbState 5 'Done'
-  Check "chain: decision Done -> module 2 starts" ((Next) -eq 'NB-4')
+  SetNbState 2 'Done'
+  Check "chain: decision Done -> module 2 starts" ((Next) -eq 'NB-6')
 
   SetAll 'Done' 'Proposed' 'Needs you' 'Done' 'Needs you'
   Check "chain: any build item in Needs you stops the chain (a later one)" ($null -eq (Next))
@@ -614,23 +644,23 @@ kept
   Check "chain: Gate Approved is never returned either" ($null -eq (Next))
 
   SetAll 'Done' 'Proposed' 'Proposed' 'Done' 'Needs you'
-  Check "chain: stopped id never returned" ($null -eq (Next @((NbItem 3).id)) -and (Next @('nope')) -eq 'NB-3')
+  Check "chain: stopped id never returned" ($null -eq (Next @((NbItem 4).id)) -and (Next @('nope')) -eq 'NB-4')
 
   SetAll 'Done' 'Done' 'Done' 'Done' 'Needs you'
   $loose = @((Proj 'NB').issues | Where-Object { -not (InModule $_.id) -and $_.sequence_id -gt 6 })
   SetNbState ([int]$loose[0].sequence_id) 'Needs you'
   Check "chain: no-module items ignored (Proposed or Needs you, none returned, none stop)" ($loose.Count -gt 2 -and $null -eq (Next))
   SetAll 'Done' 'Proposed' 'Proposed' 'Done' 'Needs you'
-  Check "chain: no-module Needs you item does not stop the chain" ((Next) -eq 'NB-3')
+  Check "chain: no-module Needs you item does not stop the chain" ((Next) -eq 'NB-4')
 
   foreach ($ps in 'Proposed', 'Needs you', 'Done') {
     SetAll 'Done' 'Proposed' 'Proposed' 'Done' 'Needs you' $ps
     Check "chain: Build plan in $ps -> nothing returned" ($null -eq (Next))
   }
   SetAll 'Done' 'Proposed' 'Proposed' 'Done' 'Needs you' 'Approved'
-  Check "chain: Build plan Approved -> chain runs" ((Next) -eq 'NB-3')
+  Check "chain: Build plan Approved -> chain runs" ((Next) -eq 'NB-4')
   SetAll 'Done' 'Cancelled' 'Proposed' 'Done' 'Needs you' 'Approved'
-  Check "chain: a Cancelled item is skipped, the next one runs" ((Next) -eq 'NB-4')
+  Check "chain: a Cancelled item is skipped, the next one runs" ((Next) -eq 'NB-6')
 
   Check "builds: Get-Builds finds NB, skips projects without a Build plan" (
     @(Get-Builds | ForEach-Object { $_.Proj.identifier }) -contains 'NB' -and @(Get-Builds | ForEach-Object { $_.Proj.identifier }) -notcontains 'ALP')
@@ -644,7 +674,7 @@ kept
   # The Gate is found by its release-gate label, not its name: renamed it is still the Gate;
   # without the label Get-Build finds none, and all Module items Done is not enough.
   SetAll 'Done' 'Done' 'Done' 'Done' 'Done'
-  $gp = Proj 'NB'; $gi = NbItem 6
+  $gp = Proj 'NB'; $gi = NbItem 3
   Api5 PATCH "/projects/$($gp.id)/issues/$($gi.id)/" @{ name = 'Deploy done' } | Out-Null
   Check "gate: renamed, still found by its release-gate label" ((Get-Build (Proj 'NB')).Gate.id -eq $gi.id)
   Api5 PATCH "/projects/$($gp.id)/issues/$($gi.id)/" @{ name = 'Deploy + Release gate'; labels = @() } | Out-Null

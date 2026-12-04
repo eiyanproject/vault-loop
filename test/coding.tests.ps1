@@ -50,10 +50,10 @@ function Jobs { $j = Invoke-RestMethod "$($n8n.Url)/_jobs"; @($j) }
 # Assign first: Invoke-RestMethod pipes a JSON array as one object.
 function Captures { $c = Invoke-RestMethod "$($n8n.Url)/_captures"; $c }
 function Calls { @(Get-Content (Join-Path $dockerRoot 'calls.log') -ErrorAction SilentlyContinue | ForEach-Object { $_ | ConvertFrom-Json }) }
-function New-ApprovedItem([string]$ident, [string]$name, [string]$noteRef) {
+function New-ApprovedItem([string]$ident, [string]$name, [string]$noteRef, [string]$line) {
   $p = Proj $ident
   $b = @{ name = $name; description_html = '<p>Do the <b>thing</b>.</p>'; state = (StateId $ident 'Approved') }
-  if ($noteRef) { $b.external_source = 'vault-loop'; $b.external_id = "$noteRef#alpha" }
+  if ($noteRef) { $b.external_source = 'vault-loop'; $b.external_id = "$noteRef#alpha$(if ($line) { "#$line" })" }
   Api POST "/projects/$($p.id)/issues/" $b
 }
 
@@ -379,6 +379,16 @@ Alerts go to the phone.
   $uCalls = @(Calls)[$nCalls..(@(Calls).Count - 1)] | Where-Object { $_.step -eq 'code' }
   $sd = Get-ChildItem (Join-Path $cfgDir 'sessions') -Directory | Where-Object Name -eq "ALP-$($iU.sequence_id)-job$((@(Jobs | Where-Object ref -eq $iU.id)[0]).id)"
   Check "standards: no standards configured -> run still works, no mount" ((@(Jobs | Where-Object ref -eq $iU.id)[0].status -eq 'done') -and -not ($uCalls.mounts -contains '/standards') -and -not ((Get-Content -Raw (Join-Path $sd.FullName 'prompt.md')) -match '/standards'))
+  # An item made from one ticked line of a "## Tickets" list: Loop lines and pr:, but the
+  # note's status stays (it belongs to the whole list).
+  Write-Note 'Improvements/List.md' "---`ntype: improvement`nstatus: queued`nsystems: [alpha]`n---`n# List`n`n## Tickets`n`n- [x] one`n- [ ] two`n"
+  $iL = New-ApprovedItem 'ALP' 'one' 'Improvements/List.md' 'tabc'
+  Enqueue $iL.id
+  Set-Config 10; $s = Join-Path $cfgDir 'state.json'; if (Test-Path $s) { Remove-Item $s }
+  $out = Run 'ok'
+  $n = Note 'Improvements/List.md'
+  Check "ticket line: PR noted in the list note, its status stays queued" ($n -match '(?m)^status: queued$' -and $n -match 'pr: \[https://github.com/o/alpha/pull/7\]' -and
+    $n -match "move ALP-$($iL.sequence_id) to Merge")
 } finally {
   foreach ($f in $plane, $n8n) { Stop-Process -Id $f.Proc.Id -Force -ErrorAction SilentlyContinue }
   Remove-Item Env:\FAKE_DOCKER_ROOT, Env:\FAKE_AGENT_SCENARIO -ErrorAction SilentlyContinue

@@ -47,6 +47,12 @@ shows where a ticket is.
 should → Medium, nice → Low. A note with several `systems:` becomes one Plane
 item per system, linked.
 
+A note with a `## Tickets` section is a list instead: each ticked line
+(`- [x] ...`) becomes its own item, and once the note is queued, ticking another
+line is enough to make its ticket (`docs/PHASE3.md`, Ticket lists). A new
+system's roadmap is written into its idea note the same way (`docs/PHASE5.md`).
+Finished notes can be moved to an `Archive/` folder: the loop never reads it.
+
 A vault with no types of its own can start from the generic templates in
 `vault/Templates/` (`vault/README.md`).
 

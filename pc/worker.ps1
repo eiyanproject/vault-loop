@@ -15,8 +15,14 @@
                    created; the note says why ("needs you") and goes back to open.
                    An idea for one system that doesn't exist yet runs the plan
                    step instead (pc\builds.ps1): its roadmap becomes a Plane
-                   project, and the note points at the Build plan item.
-    scan           triage every ready note in the ticket folders.
+                   project, and the note points at the Build plan item; its
+                   roadmap items are written into the note under "## Tickets".
+                   A note with a "## Tickets" section: each ticked line
+                   ("- [x] ...") becomes its own Plane item instead, and the
+                   line gets a link to it. Once the note is queued (or
+                   in-progress / in-review), ticking another line is enough.
+    scan           triage every ready note in the ticket folders, and every
+                   queued one with a ticked line that has no item yet.
     plane-item     an Approved Plane item: Claude Code makes the change in a
                    container and the worker opens a PR (never merges). At most
                    one per run, maxCodingPerDay a day (default 3), none while a
@@ -84,6 +90,11 @@ $ErrorActionPreference = 'Stop'
 $LoopFolders = @('Errors', 'Improvements', 'Housekeeping', 'Wishlist')
 $Priority = @{ urgent = 'urgent'; core = 'high'; should = 'medium'; nice = 'low' }
 $LabelFor = @{ error = 'incident'; improvement = 'change'; housekeeping = 'change'; idea = 'project' }
+# A note with a "## Tickets" section is read again while it has one of these statuses,
+# so ticking a line later makes its ticket without setting the note ready again.
+$TicketStatuses = @('ready', 'queued', 'in-progress', 'in-review')
+# Written after a ticked line once its item exists: "- [x] Add login → [NB-4](url)".
+$Arrow = [string][char]0x2192
 
 # --- Install / Uninstall ------------------------------------------------------------
 
@@ -277,14 +288,53 @@ try {
 
   function Get-Description([string]$ref, $note) {
     $body = @()
+    $inTickets = $false
     for ($i = $note.FmEnd + 1; $i -lt $note.Lines.Count; $i++) {
       if ($note.Lines[$i] -match '^#\s') { continue }   # the title is the item's name
       if ($note.Lines[$i] -match '^##\s+Loop\s*$') { break }
+      # The ticket list is the note's other tickets, not this one's work.
+      if ($note.Lines[$i] -match '^##\s+Tickets\s*$') { $inTickets = $true; continue }
+      if ($inTickets -and $note.Lines[$i] -match '^##?\s') { $inTickets = $false }
+      if ($inTickets) { continue }
       $body += $note.Lines[$i]
     }
     $paras = (($body -join "`n").Trim() -split "`n\s*`n") | Where-Object { $_.Trim() } |
       ForEach-Object { '<p>' + ((ConvertTo-Html $_.Trim()) -replace "`n", '<br>') + '</p>' }
     return "<p>From the inbox vault: <code>$(ConvertTo-Html $ref)</code></p>" + ($paras -join '')
+  }
+
+  # ---- the "## Tickets" section ----
+  # Checkbox lines under "## Tickets" (to the next # or ## heading; ### module headings stay
+  # inside). A ticked line with no "→ [KEY](url)" yet is waiting for its item. A build's
+  # roadmap line carries %%m<n>/i<n>%%: the roadmap item it stands for.
+  function Test-HasTickets($note) {
+    for ($i = $note.FmEnd + 1; $i -lt $note.Lines.Count; $i++) { if ($note.Lines[$i] -match '^##\s+Tickets\s*$') { return $true } }
+    return $false
+  }
+  function Get-TicketLines($note) {
+    $out = @(); $in = $false
+    for ($i = $note.FmEnd + 1; $i -lt $note.Lines.Count; $i++) {
+      $l = $note.Lines[$i]
+      if ($l -match '^##\s+Tickets\s*$') { $in = $true; continue }
+      if (-not $in) { continue }
+      if ($l -match '^##?\s') { break }
+      $m = [regex]::Match($l, '^\s*[-*]\s+\[([ xX])\]\s+(.*?)\s*$')
+      if (-not $m.Success) { continue }
+      $rest = $m.Groups[2].Value
+      $build = if ($rest -match '%%\s*(m\d+/i\d+)\s*%%') { $Matches[1] } else { $null }
+      $text = (($rest -split [regex]::Escape($Arrow))[0] -replace '%%.*?%%', '').Trim()
+      $out += [pscustomobject]@{ Index = $i; Ticked = ($m.Groups[1].Value -ne ' '); Build = $build; Text = $text
+                                 Linked = ($rest -match "$([regex]::Escape($Arrow))\s*\[[A-Z][A-Z0-9]*-\d+\]") }
+    }
+    return $out
+  }
+  # Ticked lines still waiting for their item.
+  function Get-WaitingLines($note) { @(Get-TicketLines $note | Where-Object { $_.Ticked -and -not $_.Linked -and $_.Text }) }
+  # A line's own external id part: the same text gives the same id, so a retry after a
+  # crash finds the item it already made instead of making a second one.
+  function Get-LineKey([string]$text) {
+    $b = [System.Security.Cryptography.SHA1]::HashData([System.Text.Encoding]::UTF8.GetBytes(($text -replace '\s+', ' ').Trim().ToLowerInvariant()))
+    return 't' + (([System.BitConverter]::ToString($b) -replace '-', '').Substring(0, 10).ToLowerInvariant())
   }
 
   # ---- jobs ----
@@ -307,7 +357,12 @@ try {
 
     $note = Read-Note $full
     $status = "$($note.Fm['status'])"
-    if ($status -ne 'ready') { return @{ status = 'done'; detail = "not ready (status: $(if ($status) { $status } else { 'none' })): $ref" } }
+    $hasTickets = Test-HasTickets $note
+    if ($status -ne 'ready' -and -not ($hasTickets -and $TicketStatuses -contains $status)) {
+      return @{ status = 'done'; detail = "not ready (status: $(if ($status) { $status } else { 'none' })): $ref" }
+    }
+    # Queued already: only new ticked lines matter, and none means nothing to do.
+    if ($status -ne 'ready' -and -not (Get-WaitingLines $note).Count) { return @{ status = 'done'; detail = "no new ticked lines: $ref" } }
 
     $type = "$($note.Fm['type'])"
     $systems = @($note.Fm['systems'] | Where-Object { $_ })
@@ -317,7 +372,7 @@ try {
     $unknown = @($systems | Where-Object { $s = $_; -not ($reg | Where-Object { $_.System -ieq $s }) })
 
     # An idea for one system not in the registry yet: the plan step makes its roadmap (pc\builds.ps1).
-    if ($type -eq 'idea' -and $systems.Count -eq 1 -and $unknown.Count -eq 1) { return Invoke-PlanBuild $ref $note $full }
+    if ($type -eq 'idea' -and $systems.Count -eq 1 -and $unknown.Count -eq 1 -and $status -eq 'ready') { return Invoke-PlanBuild $ref $note $full }
     if (-not $systems.Count -or $unknown.Count) {
       $why = if (-not $systems.Count) { 'needs you: systems: is empty - which system is this for?' } else { "needs you: not in the registry: $($unknown -join ', ')" }
       Update-Note $full $note @{ status = 'open' } $why
@@ -325,33 +380,69 @@ try {
                 alert = @{ title = "Needs you: $base"; msg = "$why ($ref)"; priority = 'high'; tags = 'raising_hand' } }
     }
 
+    $prio = if ($Priority["$($note.Fm['priority'])"]) { $Priority["$($note.Fm['priority'])"] } else { 'none' }
+    if ($hasTickets) { return Invoke-TicketLines $ref $note $full $known $type $prio $status }
+
     $created = @()
     foreach ($row in $known) {
-      $proj = Get-Project $row.Identifier
-      if (-not $proj) { throw "Plane has no project $($row.Identifier) for $($row.System) - run pc\setup-plane.ps1" }
-      $state = @(Get-All "/projects/$($proj.id)/states/") | Where-Object { $_.name -eq 'Proposed' } | Select-Object -First 1
-      if (-not $state) { throw "project $($row.Identifier) has no Proposed state - run pc\setup-plane.ps1" }
-      $labels = @()
-      if ($LabelFor[$type]) {
-        $l = @(Get-All "/projects/$($proj.id)/labels/") | Where-Object { $_.name -eq $LabelFor[$type] } | Select-Object -First 1
-        if ($l) { $labels = @($l.id) }
-      }
-      $ext = "$ref#$($row.System)"
-      $body = @{ name = $title; description_html = (Get-Description $ref $note); state = $state.id; labels = $labels
-                 priority = $(if ($Priority["$($note.Fm['priority'])"]) { $Priority["$($note.Fm['priority'])"] } else { 'none' })
-                 external_source = 'vault-loop'; external_id = $ext }
-      $r = Invoke-Plane POST "/projects/$($proj.id)/issues/" $body -Allow 409
-      if ($r -and $r.PSObject.Properties.Name -contains 'HttpAllowed' -and $r.HttpAllowed -eq 409) {
-        # Made by an earlier run that stopped before writing the note back.
-        $q = [uri]::EscapeDataString($ext)
-        $r = Invoke-Plane GET "/projects/$($proj.id)/issues/?external_id=$q&external_source=vault-loop"
-      }
-      $key = "$($row.Identifier)-$($r.sequence_id)"
-      $created += [pscustomobject]@{ Key = $key; Url = "$($cfg.planeWebUrl)/$($cfg.workspace)/browse/$key/" }
+      $created += New-NoteItem $row "$ref#$($row.System)" $title (Get-Description $ref $note) $type $prio
     }
     $links = ($created | ForEach-Object { "[$($_.Key)]($($_.Url))" }) -join ', '
     Update-Note $full $note @{ status = 'queued'; plane = '[' + (($created | ForEach-Object Key) -join ', ') + ']' } "queued in Plane: $links - move to Approved to start"
     return @{ status = 'done'; detail = "${ref}: queued as $(($created | ForEach-Object Key) -join ', ')" }
+  }
+
+  # One Proposed item from a note in a registry project, or the one an earlier run made
+  # with the same external id (it stopped before writing the note back). Key, Url.
+  function New-NoteItem($row, [string]$ext, [string]$name, [string]$html, [string]$type, [string]$prio) {
+    $proj = Get-Project $row.Identifier
+    if (-not $proj) { throw "Plane has no project $($row.Identifier) for $($row.System) - run pc\setup-plane.ps1" }
+    $state = @(Get-All "/projects/$($proj.id)/states/") | Where-Object { $_.name -eq 'Proposed' } | Select-Object -First 1
+    if (-not $state) { throw "project $($row.Identifier) has no Proposed state - run pc\setup-plane.ps1" }
+    $labels = @()
+    if ($LabelFor[$type]) {
+      $l = @(Get-All "/projects/$($proj.id)/labels/") | Where-Object { $_.name -eq $LabelFor[$type] } | Select-Object -First 1
+      if ($l) { $labels = @($l.id) }
+    }
+    if ($name.Length -gt 200) { $name = $name.Substring(0, 200).TrimEnd() }
+    $body = @{ name = $name; description_html = $html; state = $state.id; labels = $labels; priority = $prio
+               external_source = 'vault-loop'; external_id = $ext }
+    $r = Invoke-Plane POST "/projects/$($proj.id)/issues/" $body -Allow 409
+    if ($r -and $r.PSObject.Properties.Name -contains 'HttpAllowed' -and $r.HttpAllowed -eq 409) {
+      $q = [uri]::EscapeDataString($ext)
+      $r = Invoke-Plane GET "/projects/$($proj.id)/issues/?external_id=$q&external_source=vault-loop"
+    }
+    $key = "$($row.Identifier)-$($r.sequence_id)"
+    return [pscustomobject]@{ Key = $key; Url = "$($cfg.planeWebUrl)/$($cfg.workspace)/browse/$key/" }
+  }
+
+  # A note with "## Tickets": each ticked line without an item becomes one - per system for
+  # an ordinary line, in the build's Module for a roadmap line (%%m<n>/i<n>%%) - and the line
+  # gets "→ [KEY](url)". The whole note is never a ticket itself.
+  function Invoke-TicketLines([string]$ref, $note, [string]$full, $known, [string]$type, [string]$prio, [string]$status) {
+    $waiting = @(Get-WaitingLines $note)
+    $set = @{}
+    if ($status -eq 'ready') { $set.status = 'queued' }
+    if (-not $waiting.Count) {
+      Update-Note $full $note $set 'no ticked lines under ## Tickets yet - tick the ones to do, each becomes its own ticket'
+      return @{ status = 'done'; detail = "${ref}: no ticked lines yet" }
+    }
+    $keys = @(); $links = @()
+    foreach ($ln in $waiting) {
+      $made = if ($ln.Build) {
+        if ($known.Count -ne 1) { throw "a roadmap line ($($ln.Build)) needs exactly one system in systems:" }
+        @(Add-BuildLineItem $known[0] $ln.Build)
+      } else {
+        $html = "<p>Task: $(ConvertTo-Html $ln.Text)</p>" + (Get-Description $ref $note)
+        @(foreach ($row in $known) { New-NoteItem $row "$ref#$($row.System)#$(Get-LineKey $ln.Text)" $ln.Text $html $type $prio })
+      }
+      $note.Lines[$ln.Index] = $note.Lines[$ln.Index].TrimEnd() + " $Arrow " + (($made | ForEach-Object { "[$($_.Key)]($($_.Url))" }) -join ', ')
+      $keys += $made | ForEach-Object Key
+      $links += $made | ForEach-Object { "[$($_.Key)]($($_.Url))" }
+    }
+    $set.plane = '[' + ((@($note.Fm['plane'] | Where-Object { $_ }) + $keys | Select-Object -Unique) -join ', ') + ']'
+    Update-Note $full $note $set "tickets in Plane: $($links -join ', ') - move each to Approved to start"
+    return @{ status = 'done'; detail = "${ref}: $($keys.Count) ticket(s) made: $($keys -join ', ')" }
   }
 
   function Invoke-Scan {
@@ -361,7 +452,10 @@ try {
       if (-not (Test-Path $dir)) { continue }
       foreach ($file in Get-ChildItem $dir -Filter '*.md' -File) {
         if ($file.BaseName -ieq $f) { continue }
-        if ((Read-Note $file.FullName).Fm['status'] -ne 'ready') { continue }
+        $n = Read-Note $file.FullName
+        $st = "$($n.Fm['status'])"
+        # Ready, or holding ticked lines that have no item yet (a missed sync event).
+        if ($st -ne 'ready' -and -not ($TicketStatuses -contains $st -and (Test-HasTickets $n) -and (Get-WaitingLines $n).Count)) { continue }
         try { $one = Invoke-Triage "$f/$($file.Name)"; $results += $one; if ($one.alert) { Send-Alert $one.alert } }
         catch { $results += @{ status = 'failed'; detail = "$f/$($file.Name): $($_.Exception.Message)" } }
       }
@@ -571,10 +665,14 @@ try {
     Invoke-Plane POST "/projects/$($proj.id)/issues/$($item.id)/comments/" @{ comment_html = '<p>' + ((ConvertTo-Html $text) -replace "`n", '<br>') + '</p>' } | Out-Null
   }
 
-  # The ticket note an item came from: triage wrote external_id "<note>#<system>".
+  # The ticket note an item came from: triage wrote external_id "<note>#<system>", or
+  # "<note>#<system>#<line>" for one ticked line of a "## Tickets" list. A line's item
+  # only adds Loop lines: the note's status belongs to the whole list.
   function Update-TicketNote($item, [hashtable]$set, [string]$line, [string]$addPr) {
     if ($item.external_source -ne 'vault-loop' -or -not $item.external_id) { return }
-    $ref = ($item.external_id -split '#')[0]
+    $parts = "$($item.external_id)" -split '#'
+    $ref = $parts[0]
+    if ($parts.Count -gt 2) { $set = @{} + $set; $set.Remove('status') }
     $full = Join-Path $cfg.vault ($ref -replace '/', [System.IO.Path]::DirectorySeparatorChar)
     if (-not (Test-Path -LiteralPath $full)) { return }
     $note = Read-Note $full

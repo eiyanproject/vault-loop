@@ -19,7 +19,8 @@ stays running between runs, and only one run happens at a time.
 | `triage <note>` | Unless the note's frontmatter says `status: ready`, nothing (reported "not ready"). A ready note becomes **one Plane work item per system** in `systems:`, in state **Proposed**, made by the bot account. The note gets `status: queued`, `plane: [ALP-1, ...]` and a line under `## Loop` linking the items |
 | `triage`, no system | `systems:` empty, or a name missing from the registry: nothing is created. The note's `## Loop` says "needs you: ..." and its status goes back to `open` |
 | `triage`, new system | A `type: idea` note for a system the registry doesn't have: a plan run (`docs/PHASE5.md`) turns it into a Plane project with a roadmap |
-| `scan` | Triage every `ready` note in the ticket folders |
+| `triage`, ticket list | A note with a `## Tickets` section: each **ticked** line becomes its own item instead (below) |
+| `scan` | Triage every `ready` note in the ticket folders, and every queued list note with a ticked line that has no item yet |
 | `plane-item` | An item moved to Approved. Coding is Phase 4: reported **failed** for now. Retry it from Run now once Phase 4 exists |
 
 Only notes in `Errors/`, `Improvements/`, `Housekeeping/` and `Wishlist/` are
@@ -38,6 +39,37 @@ item and uses it: no duplicates.
 **What it writes in a note:** only `status:`, `plane:` and one line under
 `## Loop` (the section is added at the end if missing). Everything else, line
 endings included, is left as it was.
+
+## Ticket lists: one ticket per ticked line
+
+A note with a `## Tickets` heading is a list of tickets, not one ticket:
+
+```markdown
+## Tickets
+
+- [x] Rotate the old key
+- [ ] Add a health check
+```
+
+- Set the note `ready` once. Each **ticked** line (`- [x]`) becomes its own
+  Proposed item, one per system in `systems:`, named after the line. Its
+  description is the line plus the note's text (without the other lines). The
+  line then gets the link: `- [x] Rotate the old key → [ALP-7](...)`, and the
+  keys are added to `plane:`. The note itself never becomes an item.
+- The note goes to `queued`. From then on (and while it is `in-progress` or
+  `in-review`), **ticking another line is enough**: the sync event makes its
+  ticket within a minute or two, and the 15-minute scan catches one it missed.
+  No need to set `ready` again.
+- Unticked lines wait. Unticking a line that already has a ticket does nothing:
+  the ticket stays in Plane. A note set `ready` with nothing ticked goes to
+  `queued` with a Loop line saying to tick lines.
+- A line's item has `external_id: <note path>#<system>#t<hash of the line>`, so a
+  retry finds it (no duplicates). Its coding run adds Loop lines and `pr:` to the
+  note but leaves the note's `status:` alone: the status belongs to the list.
+- Checkboxes **without** a `## Tickets` heading are steps of one ticket, as before.
+
+Nothing starts by itself: approve each ticket in Plane (with `autoStart` empty in
+`config.json`, the planner only ranks and dates them; `docs/PHASE5.md`).
 
 ## 1. Let the bot create items in every project
 
