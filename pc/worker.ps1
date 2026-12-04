@@ -687,8 +687,9 @@ if [ "$state" = OPEN ]; then
   if [ "$running" -gt 0 ]; then echo "$running check(s) still running: move it to Merge again when they finish"; exit 8; fi
   if [ -n "$AUTO" ] && [ "$(jq '.statusCheckRollup | length' <<<"$info")" -eq 0 ]; then
     # a failed lookup counts as "has workflows": waiting is the safe side
-    workflows=$(gh api "repos/$REPO/actions/workflows" --jq .total_count 2>/dev/null || echo 1)
-    if [ "${workflows:-1}" -gt 0 ]; then echo "no checks have registered yet: waiting for CI"; exit 8; fi
+    workflows=$(gh api "repos/$REPO/actions/workflows" --jq .total_count 2>/dev/null) || workflows=1
+    case "$workflows" in ''|*[!0-9]*) workflows=1 ;; esac
+    if [ "$workflows" -gt 0 ]; then echo "no checks have registered yet: waiting for CI"; exit 8; fi
   fi
   gh pr merge "$PR" --squash
   echo "merged"
