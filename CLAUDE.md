@@ -39,6 +39,9 @@ PC helpers: `pwsh -File test/pc.tests.ps1`, `test/worker.tests.ps1`,
 `test/coding.tests.ps1`, `test/builds.tests.ps1` and `test/planner.tests.ps1` (they need `python` on PATH and run against
 `test/fake-plane.py`, `test/fake-n8n.py` and `test/fake-docker.ps1`, never a
 real Plane, queue, container, Claude or scheduled task).
+`test/agent-image.tests.ps1` is the one that runs the real agent image: it checks
+step exit codes survive the shell. Steps run as `bash -c`, never `bash -lc` (a login
+shell's `~/.bash_logout` turns `exit N` under `set -e` into 1).
 
 - Coding runs (`docs/PHASE4.md`): the step that holds the Claude token must
   never get a GitHub token, and the steps that hold the GitHub token never run

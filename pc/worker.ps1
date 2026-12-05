@@ -606,7 +606,11 @@ try {
     foreach ($m in $mounts) { $a += @('-v', $m) }
     foreach ($k in $envs.Keys) { $a += @('-e', $k) }
     # A Windows checkout (core.autocrlf) gives the here-strings CRLF; bash needs LF.
-    $a += @($image, 'bash', '-lc', ($script -replace "`r", ''))
+    # `bash -c`, never `-lc`: a login shell runs the image's ~/.bash_logout on exit, and
+    # under `set -e` its failing clear_console test turns every `exit N` into exit 1, so
+    # the step's exit codes (conflicts, checks running...) were lost.
+    # test/agent-image.tests.ps1 checks this against the real image.
+    $a += @($image, 'bash', '-c', ($script -replace "`r", ''))
     $stopped = $false
     foreach ($k in $envs.Keys) { Set-Item "Env:$k" $envs[$k] }
     try {

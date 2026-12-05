@@ -65,4 +65,5 @@ pwsh -File test/worker.tests.ps1
 pwsh -File test/coding.tests.ps1
 pwsh -File test/builds.tests.ps1
 pwsh -File test/planner.tests.ps1
+pwsh -File test/agent-image.tests.ps1   # the real agent image: step exit codes survive the shell
 ```

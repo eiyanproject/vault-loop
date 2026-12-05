@@ -260,3 +260,12 @@ run, the daily cap and the usage-limit pause. `test/run-n8n.sh` checks n8n's
 `kinds` filter. **Not covered:** a real Claude run, a real clone/push/PR, and
 Plane's real API (checked against Plane 1.5.0's code only). The first live
 ticket is that test.
+
+`pwsh -File test\agent-image.tests.ps1` runs the **real** `vault-loop-agent` image
+(no Claude, no token) and checks that the shell the worker starts each step with
+keeps the step's exit code: `exit 0`, `3`, `5`, `8` and `10` under `set -e`, and that
+`claude`, `gh`, `git`, `jq` and `pwsh` resolve. The fake Docker never runs bash, so
+only this test can catch a shell that changes exit codes. Until 6 Dec 2026 the steps
+ran as `bash -lc`; the login shell's `~/.bash_logout` turned every `exit N` into 1,
+so a conflict, running checks or a closed PR all showed as "merge failed (exit 1)"
+and went to Needs you. It says SKIP without Docker or the image.
