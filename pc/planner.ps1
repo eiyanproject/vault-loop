@@ -167,12 +167,17 @@ exit 0
     if (-not $summary) { $summary = "$($order.Count) items ranked." }
 
     # Dates: 3 a day from today, start and target the same day, so Plane's timeline shows the forecast.
+    $dated = @()
     for ($k = 0; $k -lt $order.Count; $k++) {
       $day = $now.Date.AddDays([Math]::Floor($k / $PlannerPerDay)).ToString('yyyy-MM-dd')
       $p = $script:PlannerProjects[$order[$k].id]
-      try { Invoke-Plane PATCH "/projects/$($p.id)/issues/$($order[$k].id)/" @{ start_date = $day; target_date = $day } | Out-Null }
+      try { Invoke-Plane PATCH "/projects/$($p.id)/issues/$($order[$k].id)/" @{ start_date = $day; target_date = $day } | Out-Null; $dated += @{ proj = $p; id = $order[$k].id; day = $day } }
       catch { Log "  (could not date $($p.identifier) item $($order[$k].id): $($_.Exception.Message))" }
     }
+    # The same schedule as Plane cycles (one a week per project), then each build's Modules.
+    Update-PlanCycles $dated $now
+    $seenP = @{}
+    foreach ($p in @($script:PlannerProjects.Values)) { if (-not $seenP.ContainsKey("$($p.id)")) { $seenP["$($p.id)"] = $true; Update-BuildModules $p } }
     Write-Utf8 (Join-Path $ConfigDir 'plan.json') (@{ date = $today; order = @($order); summary = $summary } | ConvertTo-Json -Depth 5)
     $s = Get-State; $s.lastPlanDay = $today; Save-State $s
     return @{ status = 'done'; detail = "plan-day: ranked $($order.Count) of $(@($snap.items).Count) open items"; claude = $cj
@@ -196,6 +201,34 @@ exit 0
       foreach ($fn in 'prompt.md', 'claude.json', 'plan.json', 'snapshot.json') { $p = Join-Path $jobDir $fn; if ($sessDir -and (Test-Path $p)) { Copy-Item $p $sessDir -Force } }
       Remove-Item -Recurse -Force $jobDir -ErrorAction SilentlyContinue
     }
+  }
+}
+
+# The planner's dates as Plane cycles: per project, one cycle a week (Monday to Sunday),
+# named "Week of <Monday>", made when a dated item falls in it; each dated item is put in
+# its week's cycle (Plane moves an item out of any other cycle). A new cycle starts no
+# earlier than today. Cycles are switched on for the project first. Never throws.
+function Update-PlanCycles($dated, [datetime]$now) {
+  foreach ($g in @($dated | Group-Object { "$($_.proj.id)" })) {
+    $p = $g.Group[0].proj
+    try {
+      if ($p.PSObject.Properties.Name -contains 'cycle_view' -and -not $p.cycle_view) {
+        Invoke-Plane PATCH "/projects/$($p.id)/" @{ cycle_view = $true } | Out-Null
+      }
+      $have = @{}; foreach ($c in @(Get-All "/projects/$($p.id)/cycles/")) { $have["$($c.name)"] = $c }
+      foreach ($w in @($g.Group | Group-Object { $d = [datetime]::ParseExact($_.day, 'yyyy-MM-dd', $null); $d.AddDays(-(([int]$d.DayOfWeek + 6) % 7)).ToString('yyyy-MM-dd') })) {
+        $mon = [datetime]::ParseExact($w.Name, 'yyyy-MM-dd', $null)
+        $name = "Week of $($w.Name)"
+        $c = $have[$name]
+        if (-not $c) {
+          $start = if ($mon -lt $now.Date) { $now.Date } else { $mon }
+          $b = @{ name = $name; start_date = $start.ToString('yyyy-MM-dd'); end_date = $mon.AddDays(6).ToString('yyyy-MM-dd'); project_id = "$($p.id)"; owned_by = "$((Get-Me).id)" }
+          $c = Invoke-Plane POST "/projects/$($p.id)/cycles/" $b
+          $have[$name] = $c
+        }
+        Invoke-Plane POST "/projects/$($p.id)/cycles/$($c.id)/cycle-issues/" @{ issues = @($w.Group | ForEach-Object { "$($_.id)" }) } | Out-Null
+      }
+    } catch { Log "  (could not put $($p.identifier)'s dated items in cycles: $($_.Exception.Message))" }
   }
 }
 

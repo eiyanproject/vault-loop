@@ -153,6 +153,13 @@ try {
   $expect = @('2026-12-01', '2026-12-01', '2026-12-01', '2026-12-02', '2026-12-02', '2026-12-02', '2026-12-03')
   $ok = $true; for ($k = 0; $k -lt 7; $k++) { $i = $dd[$ranked[$k].id]; if ($i.start_date -ne $expect[$k] -or $i.target_date -ne $expect[$k]) { $ok = $false } }
   Check "planner: dates set 3 a day in order" $ok
+  $cyc = { param($ident) @((Proj $ident).cycles) }
+  $inCycle = { param($ident, $c) @($c.issue_ids) }
+  $ca = & $cyc 'ALP'; $cn = & $cyc 'NB'
+  Check "planner: the dated items go into their week's cycle per project (from today, to Sunday)" (
+    $ca.Count -eq 1 -and $ca[0].name -eq 'Week of 2026-11-30' -and $ca[0].start_date -eq '2026-12-01' -and $ca[0].end_date -eq '2026-12-06' -and
+    @($a1, $a2, $a3, $a4, $a5 | Where-Object { @($ca[0].issue_ids) -notcontains $_.id }).Count -eq 0 -and
+    $cn.Count -eq 1 -and @($n2, $n3 | Where-Object { @($cn[0].issue_ids) -notcontains $_.id }).Count -eq 0 -and @($cn[0].issue_ids) -notcontains $bp.id)
   Check "planner: unknown id ignored, others applied (and the duplicate counted once)" ($ok -and -not $dd[$bp.id].start_date -and -not $dd[$a6.id].start_date -and $out -match 'no-such-id')
   $saved = Get-Content -Raw $planJson | ConvertFrom-Json
   Check "planner: plan.json saved" ($saved.date -eq $today -and @($saved.order).Count -eq 7 -and $saved.order[0].id -eq $a1.id -and $saved.order[0].start -eq $true -and

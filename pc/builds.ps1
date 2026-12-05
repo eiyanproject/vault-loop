@@ -286,12 +286,13 @@ function New-BuildInPlane([string]$ref, $note, [string]$full, [string]$system, [
     $made = 0
     # Build items carry source vault-loop-build, so nothing reads them as linked to a ticket note.
     $item = {
-      param([string]$src, [string]$ext, [string]$name, [string]$html, [string]$state, [string[]]$labelNames, [string]$priority)
+      param([string]$src, [string]$ext, [string]$name, [string]$html, [string]$state, [string[]]$labelNames, [string]$priority, [string]$parent)
       $old = $have["$src|$ext"]
       if ($old) { return $old }
       $b = @{ name = $name; description_html = $html; state = $states[$state]; labels = @($labelNames | ForEach-Object { $labels[$_] } | Where-Object { $_ })
               priority = $(if ($priority) { $priority } else { 'none' }); external_source = $src; external_id = $ext }
       $own = Get-OwnerAssignees $pid_ $state; if ($own) { $b.assignees = $own }
+      if ($parent) { $b.parent = $parent }   # a sub-issue of the Build plan
       $r = Invoke-Plane POST "/projects/$pid_/issues/" $b
       $have["$src|$ext"] = $r; $script:madeNow++
       return $r
@@ -319,7 +320,7 @@ function New-BuildInPlane([string]$ref, $note, [string]$full, [string]$system, [
       $mod = $mods[$m]
       $at = "adding module $($m + 1) of $($mods.Count)"
       $pm = $haveMods["$($mod.name)"]
-      if (-not $pm) { $pm = Invoke-Plane POST "/projects/$pid_/modules/" @{ name = "$($mod.name)"; description = "$($mod.goal)" }; $haveMods["$($mod.name)"] = $pm }
+      if (-not $pm) { $pm = Invoke-Plane POST "/projects/$pid_/modules/" (New-ModuleBody $pid_ $mod); $haveMods["$($mod.name)"] = $pm }
       $modIds += $pm.id
       $nItems += @($mod.items | Where-Object { $null -ne $_ }).Count
     }
@@ -333,7 +334,7 @@ function New-BuildInPlane([string]$ref, $note, [string]$full, [string]$system, [
       $opts = @($dec.options | Where-Object { "$_".Trim() })
       if ($opts.Count) { $html += '<p>Options:</p><ul>' + (($opts | ForEach-Object { "<li>$(& $h $_)</li>" }) -join '') + '</ul>' }
       $html += "<p>Blocks module: $([int]$dec.blocks_module)</p><p>Answer in a comment, then move this item to Approved. If it isn't needed, move it to Done.</p>"
-      $r = & $item 'vault-loop-build' "$ident/d$d" "$($dec.name)" $html 'Needs you' @('decision') $null
+      $r = & $item 'vault-loop-build' "$ident/d$d" "$($dec.name)" $html 'Needs you' @('decision') $null "$($bp.id)"
       $decKeys += "$ident-$($r.sequence_id) $($dec.name) (blocks module $([int]$dec.blocks_module))"
     }
 
@@ -341,7 +342,7 @@ function New-BuildInPlane([string]$ref, $note, [string]$full, [string]$system, [
     $gateFile = if ($standards) { Join-Path $standards 'Release gate.md' } else { $null }
     $gateHtml = if ($gateFile -and (Test-Path -LiteralPath $gateFile)) { ConvertTo-HtmlParas ([System.IO.File]::ReadAllText($gateFile)) }
                 else { '<p>Release gate: deploy the system, then check its backups and a tested restore, monitoring and alerts, and its hostname before moving this item to Done.</p>' }
-    $gate = & $item 'vault-loop-build' "$ident/gate" 'Deploy + Release gate' ('<p>Yours, never coded: deploy the system, go through this checklist, then move this item to Done.</p>' + $gateHtml) 'Needs you' @('release-gate') $null
+    $gate = & $item 'vault-loop-build' "$ident/gate" 'Deploy + Release gate' ('<p>Yours, never coded: deploy the system, go through this checklist, then move this item to Done.</p>' + $gateHtml) 'Needs you' @('release-gate') $null "$($bp.id)"
     & $link $modIds[-1] @("$($gate.id)")
     $gateKey = "$ident-$($gate.sequence_id)"
 
@@ -462,17 +463,96 @@ function Add-BuildLineItem($row, [string]$mi) {
   $b = @{ name = "$($it.name)"; description_html = (Get-BuildItemHtml $it $mod); state = $state
           priority = 'none'; external_source = 'vault-loop-build'; external_id = $ext }
   $own = Get-OwnerAssignees "$($proj.id)" 'Proposed'; if ($own) { $b.assignees = $own }
+  # A sub-issue of the build's Build plan.
+  $bp = Find-ExtItem $proj "$($saved.ref)#$($row.System)" 'vault-loop'
+  if ($bp) { $b.parent = "$($bp.id)" }
   $r = Invoke-Plane POST "/projects/$($proj.id)/issues/" $b -Allow 409
-  if ($r -and $r.PSObject.Properties.Name -contains 'HttpAllowed' -and $r.HttpAllowed -eq 409) {
+  $fresh = -not ($r -and $r.PSObject.Properties.Name -contains 'HttpAllowed' -and $r.HttpAllowed -eq 409)
+  if (-not $fresh) {
     # Made by an earlier run that stopped before writing the note back.
     $r = Invoke-Plane GET "/projects/$($proj.id)/issues/?external_id=$([uri]::EscapeDataString($ext))&external_source=vault-loop-build"
   }
   $pm = @(Get-All "/projects/$($proj.id)/modules/") | Where-Object { "$($_.name)" -eq "$($mod.name)" } | Select-Object -First 1
-  if (-not $pm) { $pm = Invoke-Plane POST "/projects/$($proj.id)/modules/" @{ name = "$($mod.name)"; description = "$($mod.goal)" } }
+  if (-not $pm) { $pm = Invoke-Plane POST "/projects/$($proj.id)/modules/" (New-ModuleBody "$($proj.id)" $mod) }
   $in = @(Get-All "/projects/$($proj.id)/modules/$($pm.id)/module-issues/" | ForEach-Object { "$($_.id)" })
   if ($in -notcontains "$($r.id)") { Invoke-Plane POST "/projects/$($proj.id)/modules/$($pm.id)/module-issues/" @{ issues = @("$($r.id)") } | Out-Null }
+  if ($fresh) { Add-BuildRelations $proj $r $m $i @($saved.roadmap.decisions | Where-Object { $null -ne $_ }) }
   $key = "$($proj.identifier)-$($r.sequence_id)"
   return [pscustomobject]@{ Key = $key; Url = "$($cfg.planeWebUrl)/$($cfg.workspace)/browse/$key/" }
+}
+
+# One item by its external id and source, or $null.
+function Find-ExtItem($proj, [string]$ext, [string]$src) {
+  $r = Invoke-Plane GET "/projects/$($proj.id)/issues/?external_id=$([uri]::EscapeDataString($ext))&external_source=$src" -Allow 404
+  if (-not $r -or ($r.PSObject.Properties.Name -contains 'HttpAllowed')) { return $null }
+  if ($r.PSObject.Properties.Name -contains 'results') { return @($r.results)[0] }
+  return $r
+}
+
+# A new Module: its goal, status planned, the owner as lead (config "owner").
+function New-ModuleBody([string]$projectId, $mod) {
+  $b = @{ name = "$($mod.name)"; description = "$($mod.goal)"; status = 'planned' }
+  $own = Get-OwnerAssignees $projectId 'Proposed'
+  if ($own) { $b.lead = $own[0]; $b.members = $own }
+  return $b
+}
+
+# Relations for a newly ticked build item (m, i), so Plane shows the build order:
+# blocked by the nearest earlier ticked item, blocking the nearest later one, and blocked by
+# each decision that blocks its Module. Shown in Plane only: the dispatcher keeps its own order.
+# Never stops the ticket: a failure is logged.
+function Add-BuildRelations($proj, $item, [int]$m, [int]$i, $decisions) {
+  try {
+    $pos = { param([string]$ext) if ($ext -match '/m(\d+)/i(\d+)$') { [int]$Matches[1] * 10000 + [int]$Matches[2] } else { -1 } }
+    $me = $m * 10000 + $i
+    $build = @(Get-All "/projects/$($proj.id)/issues/" | Where-Object { $_.external_source -eq 'vault-loop-build' -and "$($_.id)" -ne "$($item.id)" })
+    $ranked = @($build | ForEach-Object { [pscustomobject]@{ Item = $_; Pos = (& $pos "$($_.external_id)") } } | Where-Object { $_.Pos -ge 0 })
+    $before = $ranked | Where-Object { $_.Pos -lt $me } | Sort-Object Pos | Select-Object -Last 1
+    $after = $ranked | Where-Object { $_.Pos -gt $me } | Sort-Object Pos | Select-Object -First 1
+    $blockers = @()
+    if ($before) { $blockers += "$($before.Item.id)" }
+    for ($d = 0; $d -lt @($decisions).Count; $d++) {
+      if ([int]$decisions[$d].blocks_module -ne $m) { continue }
+      $dec = $build | Where-Object { "$($_.external_id)" -eq "$($proj.identifier)/d$($d + 1)" } | Select-Object -First 1
+      if ($dec) { $blockers += "$($dec.id)" }
+    }
+    if ($blockers.Count) { Invoke-Plane POST "/projects/$($proj.id)/work-items/$($item.id)/relations/" @{ relation_type = 'blocked_by'; issues = $blockers } | Out-Null }
+    if ($after) { Invoke-Plane POST "/projects/$($proj.id)/work-items/$($after.Item.id)/relations/" @{ relation_type = 'blocked_by'; issues = @("$($item.id)") } | Out-Null }
+  } catch { Log "  (could not add the build order relations for $($proj.identifier)-$($item.sequence_id): $($_.Exception.Message))" }
+}
+
+# Each Module of a project: start and target dates from its items' dates, the owner as lead,
+# and a status from its items: completed when every item is Done and every roadmap line of
+# the Module has its item, in-progress once one has started (or is done), else planned. The
+# Release gate counts only toward completed. Writes only what changed; never throws.
+function Update-BuildModules($proj) {
+  try {
+    $mods = @(Get-All "/projects/$($proj.id)/modules/")
+    if (-not $mods.Count) { return }
+    $names = @{}; foreach ($s in @(Get-All "/projects/$($proj.id)/states/")) { $names["$($s.id)"] = "$($s.name)" }
+    $row = @(Read-Registry $registryPath | Where-Object { $_.Identifier -eq $proj.identifier })[0]
+    $rmMods = $null
+    if ($row) { $rp = Get-RoadmapPath $row.System; if (Test-Path -LiteralPath $rp) { $rmMods = @((Get-Content -Raw -LiteralPath $rp | ConvertFrom-Json).roadmap.modules | Where-Object { $null -ne $_ }) } }
+    $own = Get-OwnerAssignees "$($proj.id)" 'Proposed'
+    foreach ($pm in $mods) {
+      $its = @(Get-All "/projects/$($proj.id)/modules/$($pm.id)/module-issues/")
+      $work = @($its | Where-Object { "$($_.external_id)" -notmatch '/gate$' })
+      $st = @($work | ForEach-Object { $names["$($_.state)"] })
+      $want = $rmMods | Where-Object { "$($_.name)" -eq "$($pm.name)" } | Select-Object -First 1
+      $allLines = -not $want -or $work.Count -ge @($want.items | Where-Object { $null -ne $_ }).Count
+      $status = if ($its.Count -and @($its | Where-Object { $names["$($_.state)"] -ne 'Done' }).Count -eq 0 -and $allLines) { 'completed' }
+                elseif (@($st | Where-Object { $_ -in 'Approved', 'Agent working', 'In review', 'Merge', 'Needs you', 'Done' }).Count) { 'in-progress' }
+                else { 'planned' }
+      $starts = @($its | ForEach-Object { "$($_.start_date)" } | Where-Object { $_ } | Sort-Object)
+      $ends = @($its | ForEach-Object { "$($_.target_date)" } | Where-Object { $_ } | Sort-Object)
+      $b = @{}
+      if ("$($pm.status)" -ne $status) { $b.status = $status }
+      if ($starts.Count -and "$($pm.start_date)" -ne $starts[0]) { $b.start_date = $starts[0] }
+      if ($ends.Count -and "$($pm.target_date)" -ne $ends[-1]) { $b.target_date = $ends[-1] }
+      if ($own -and -not $pm.lead) { $b.lead = $own[0] }
+      if ($b.Count) { Invoke-Plane PATCH "/projects/$($proj.id)/modules/$($pm.id)/" $b | Out-Null }
+    }
+  } catch { Log "  (could not update $($proj.identifier)'s modules: $($_.Exception.Message))" }
 }
 
 # --- Approving the build (design section 2) ------------------------------------------------

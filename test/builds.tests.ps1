@@ -181,6 +181,13 @@ kept
     $bySeq[4].description_html -match 'Requirements: OBS-01, REL-01' -and $bySeq[5].description_html -match 'the feed is parsed' -and
     $bySeq[5].description_html -match 'Module goal: One keyword from one source\.' -and $bySeq[6].description_html -match 'Requirements: REL-01' -and
     $bySeq[5].external_source -eq 'vault-loop-build' -and $bySeq[5].external_id -eq 'NB/m1/i1')
+  $rel = { param($i) @($i.relations.blocked_by) }
+  Check "plane: decisions, gate and ticked items are sub-issues of the Build plan" (
+    @(2, 3, 4, 5, 6 | Where-Object { "$($bySeq[$_].parent)" -ne "$($bySeq[1].id)" }).Count -eq 0 -and -not $bySeq[1].parent)
+  Check "plane: ticked items are blocked by the one before them in the roadmap, and by the decisions of their module" (
+    (& $rel $bySeq[4]) -join ',' -eq "$($bySeq[5].id)" -and -not (& $rel $bySeq[5]).Count -and
+    (& $rel $bySeq[6]) -contains "$($bySeq[4].id)" -and (& $rel $bySeq[6]) -contains "$($bySeq[2].id)")
+  Check "plane: Modules are planned, led by the owner" (@($nb.modules | Where-Object { $_.lead -ne 'u-owner' -or $_.status -ne 'planned' }).Count -eq 0)
   $n = Note 'Wishlist/News.md'
   Check "tick: the lines link their items, the note lists them, no Claude run" (
     $n -match '(?m)^- \[x\] Show the page %%m1/i2%% → \[NB-4\]\(https://plane.example.test/ws/browse/NB-4/\)$' -and
@@ -672,6 +679,27 @@ kept
   Check "chain: decision Approved but not Done still blocks" ($null -eq (Next))
   SetNbState 2 'Done'
   Check "chain: decision Done -> module 2 starts" ((Next) -eq 'NB-6')
+
+  # Module status and dates follow the items (the Release gate only counts for completed).
+  if (-not $ConfigDir) { $ConfigDir = $cfgDir }
+  $np = Proj 'NB'
+  function NbId([int]$seq) { "$(@((Proj 'NB').issues | Where-Object sequence_id -eq $seq)[0].id)" }
+  Api5 PATCH "/projects/$($np.id)/issues/$(NbId 5)/" @{ start_date = '2026-12-02'; target_date = '2026-12-02' } | Out-Null
+  Api5 PATCH "/projects/$($np.id)/issues/$(NbId 4)/" @{ start_date = '2026-12-04'; target_date = '2026-12-04' } | Out-Null
+  function ModOf([int]$k) { @((Proj 'NB').modules)[$k] }
+  SetAll 'Proposed' 'Proposed' 'Proposed' 'Done' 'Needs you'
+  Update-BuildModules (Proj 'NB')
+  Check "modules: nothing started -> planned, dates from the items, the gate in Needs you does not start module 2" (
+    (ModOf 0).status -eq 'planned' -and (ModOf 0).start_date -eq '2026-12-02' -and (ModOf 0).target_date -eq '2026-12-04' -and (ModOf 1).status -eq 'planned')
+  SetAll 'Done' 'Agent working' 'Proposed' 'Done' 'Needs you'
+  Update-BuildModules (Proj 'NB')
+  Check "modules: an item started -> in-progress" ((ModOf 0).status -eq 'in-progress' -and (ModOf 1).status -eq 'planned')
+  SetAll 'Done' 'Done' 'Done' 'Done' 'Needs you'
+  Update-BuildModules (Proj 'NB')
+  Check "modules: all items Done -> completed; the last module waits for its gate" ((ModOf 0).status -eq 'completed' -and (ModOf 1).status -eq 'in-progress')
+  SetAll 'Done' 'Done' 'Done' 'Done' 'Done'
+  Update-BuildModules (Proj 'NB')
+  Check "modules: the gate Done too -> the last module completed" ((ModOf 1).status -eq 'completed')
 
   SetAll 'Done' 'Proposed' 'Needs you' 'Done' 'Needs you'
   Check "chain: any build item in Needs you stops the chain (a later one)" ($null -eq (Next))

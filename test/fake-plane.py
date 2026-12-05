@@ -58,7 +58,7 @@ def page(items):
 
 
 def public(obj):
-    return {k: v for k, v in obj.items() if k not in ("states", "labels", "members", "issues", "modules")}
+    return {k: v for k, v in obj.items() if k not in ("states", "labels", "members", "issues", "modules", "cycles")}
 
 
 class H(BaseHTTPRequestHandler):
@@ -164,7 +164,7 @@ class H(BaseHTTPRequestHandler):
                 if any(p["identifier"] == ident for p in STORE["projects"]):
                     return self.send(409, {"identifier": "The project identifier is already taken"})
                 p = {"id": str(uuid.uuid4()), "name": b["name"], "identifier": ident, "labels": [],
-                     "module_view": bool(b.get("module_view", True)),
+                     "module_view": bool(b.get("module_view", True)), "cycle_view": bool(b.get("cycle_view", True)), "cycles": [],
                      "members": ["u-owner"], "issues": [], "modules": [],
                      "states": [{"id": str(uuid.uuid4()), "name": n, "group": g, "default": d, "color": "#000000"}
                                 for n, g, d in DEFAULT_STATES]}
@@ -177,7 +177,7 @@ class H(BaseHTTPRequestHandler):
                 if k in b:
                     proj[k] = b[k]
             return self.send(200, public(proj))
-        if proj is None or len(rest) < 2 or rest[1] not in ("states", "labels", "project-members", "issues", "modules"):
+        if proj is None or len(rest) < 2 or rest[1] not in ("states", "labels", "project-members", "issues", "modules", "cycles", "work-items"):
             return self.send(404, {"detail": "not found"})
         kind = rest[1]
         if kind == "project-members" and len(rest) == 2:
@@ -190,6 +190,48 @@ class H(BaseHTTPRequestHandler):
                 if b["member"] not in proj["members"]:
                     proj["members"].append(b["member"])
                 return self.send(201, {"id": str(uuid.uuid4()), "member": b["member"], "role": b.get("role")})
+        if kind == "cycles":
+            cycles = proj.setdefault("cycles", [])
+            if len(rest) == 2 and method == "GET":
+                return self.send(200, page([{k: v for k, v in c.items() if k != "issue_ids"} for c in cycles]))
+            if len(rest) == 2 and method == "POST":
+                b = self.body()
+                if not proj.get("cycle_view", True):
+                    return self.send(400, {"error": "Cycles are not enabled for this project"})
+                if not b.get("name") or not b.get("start_date") or not b.get("end_date") or b["start_date"] > b["end_date"]:
+                    return self.send(400, {"error": "name, start_date and end_date (start <= end) are required"})
+                if any(not (b["end_date"] < c["start_date"] or b["start_date"] > c["end_date"]) for c in cycles):
+                    return self.send(409, {"error": "You already have a cycle on the given dates"})
+                c = {"id": str(uuid.uuid4()), "project": proj["id"], "issue_ids": [], **b}
+                cycles.append(c)
+                return self.send(201, {k: v for k, v in c.items() if k != "issue_ids"})
+            c = next((x for x in cycles if len(rest) > 2 and x["id"] == rest[2]), None)
+            if c is None or len(rest) != 4 or rest[3] != "cycle-issues":
+                return self.send(404, {"detail": "not found"})
+            if method == "GET":
+                return self.send(200, page([i for i in proj["issues"] if i["id"] in c["issue_ids"]]))
+            if method == "POST":
+                ids = self.body().get("issues", [])
+                for x in cycles:   # an item is in one cycle: adding moves it
+                    x["issue_ids"] = [i for i in x["issue_ids"] if i not in ids]
+                c["issue_ids"] += ids
+                return self.send(201, {"issues": ids})
+        if kind == "work-items":
+            item = next((i for i in proj["issues"] if len(rest) > 2 and i["id"] == rest[2]), None)
+            if item is None or len(rest) != 4 or rest[3] != "relations":
+                return self.send(404, {"detail": "not found"})
+            rel = item.setdefault("relations", {k: [] for k in ("blocking", "blocked_by", "duplicate", "relates_to")})
+            if method == "GET":
+                return self.send(200, rel)
+            if method == "POST":
+                b = self.body()
+                kind_ = b.get("relation_type")
+                if kind_ not in rel or not b.get("issues"):
+                    return self.send(400, {"error": "relation_type and issues are required"})
+                for i in b["issues"]:
+                    if i not in rel[kind_]:
+                        rel[kind_].append(i)
+                return self.send(201, rel)
         if kind == "modules":
             def pub(m):
                 return {k: v for k, v in m.items() if k != "issue_ids"}
@@ -207,6 +249,12 @@ class H(BaseHTTPRequestHandler):
                 proj["modules"].append(mod)
                 return self.send(201, pub(mod))
             mod = next((m for m in proj["modules"] if len(rest) > 2 and m["id"] == rest[2]), None)
+            if mod is not None and len(rest) == 3 and method == "PATCH":
+                b = self.body()
+                if b.get("status") and b["status"] not in ("backlog", "planned", "in-progress", "paused", "completed", "cancelled"):
+                    return self.send(400, {"status": ["not a valid choice"]})
+                mod.update(b)
+                return self.send(200, pub(mod))
             if mod is None or len(rest) != 4 or rest[3] != "module-issues":
                 return self.send(404, {"detail": "not found"})
             if method == "GET":

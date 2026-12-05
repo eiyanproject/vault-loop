@@ -678,6 +678,8 @@ try {
         if ($cur -notcontains $own[0]) { $b.assignees = @($cur + $own | Where-Object { $_ }) }
       }
       Invoke-Plane PATCH "/projects/$($proj.id)/issues/$($item.id)/" $b | Out-Null
+      # A finished item can finish its Module (Update-BuildModules never throws).
+      if ($name -eq 'Done') { Update-BuildModules $proj }
     }
   }
   function Add-ItemComment($proj, $item, [string]$text) {

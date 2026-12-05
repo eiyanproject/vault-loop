@@ -241,6 +241,25 @@ the item's priority decides (urgent → `urgent`, high → `core`, medium → `s
 low → `nice`); `build` means a build's next item. Add `should` or `nice` to widen
 it, or set `[]` for the planner to rank and date but never start anything.
 
+## How it shows in Plane
+
+What the loop sets in Plane (1.5.0), so a build reads well there. All of it is display:
+the worker and the dispatcher keep their own order and never read it back.
+
+| Plane feature | Set by | What it shows |
+|---|---|---|
+| Assignee | every create or move into Proposed, Needs you or In review (config `owner`) | what waits on you: **Your work**, or *Assignee: me* |
+| Sub-issues | the plan (decisions, gate) and each ticked roadmap line | a build's items under its Build plan |
+| Relations (*blocked by*) | each ticked roadmap line | the build order: blocked by the nearest earlier ticked item (and blocking the next one), and by each decision that blocks its Module |
+| Module lead, status, dates | the plan (lead, `planned`); the daily plan and every move to Done | lead = owner; `in-progress` once an item started, `completed` when every item is Done and every roadmap line of the Module has its item (the Release gate counts only for completed); start and target = its items' earliest start and latest target |
+| Cycles | the daily plan | one cycle a week per project, `Week of <Monday>` (a new one starts no earlier than today), holding the items dated in that week; Cycles are switched on in the project first |
+| Start and target dates | the daily plan | 3 items a day from today, in the plan's order (timeline / Gantt) |
+
+Not set, because Plane 1.5.0's API (the bot's API key) has no endpoint for them
+(each answers 404): **estimates**, **Pages** and saved **Views**. They exist only in
+Plane's web-app API, which needs a browser login; the bot is never given a password.
+A saved view is a one-off in the web app (filter *Assignee: me*, *Save view*).
+
 ## Stopping
 
 - **An item:** move it to **Needs you**. It is never started again until you
