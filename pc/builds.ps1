@@ -11,7 +11,7 @@
 $MaxRoadmapItems = 60
 
 # $null when the roadmap (from roadmap.json) can be created, else why not.
-function Test-Roadmap($rm) {
+function Test-Roadmap($rm, [string]$ownIdent = '') {
   if (-not $rm -or $rm -isnot [psobject]) { return 'roadmap.json is not a JSON object' }
   $text = { param($o, [string]$k) $o -and ($o.PSObject.Properties.Name -contains $k) -and "$($o.$k)".Trim() -ne '' }
   $list = { param($o, [string]$k) $o -and ($o.PSObject.Properties.Name -contains $k) -and ($null -eq $o.$k -or $o.$k -is [array]) }
@@ -47,7 +47,7 @@ function Test-Roadmap($rm) {
     }
   }
   if (-not (& $list $rm 'not_covered')) { return 'it has no not_covered list' }
-  if (@(Get-All '/projects/') | Where-Object { $_.identifier -eq $rm.identifier }) { return "identifier $($rm.identifier) is already taken in Plane" }
+  if ("$($rm.identifier)" -ne $ownIdent -and (@(Get-All '/projects/') | Where-Object { $_.identifier -eq $rm.identifier })) { return "identifier $($rm.identifier) is already taken in Plane" }
   return $null
 }
 
@@ -59,7 +59,9 @@ function ConvertTo-HtmlParas([string]$md) {
     ForEach-Object { '<p>' + ((ConvertTo-Html $_.Trim()) -replace "`n", '<br>') + '</p>' }) -join ''
 }
 
-function Invoke-PlanBuild([string]$ref, $note, [string]$full) {
+# $planned: the registry row of a planned system (no repo, its Plane project has no Build
+# plan): the roadmap goes into that project, under its identifier, and no row is added.
+function Invoke-PlanBuild([string]$ref, $note, [string]$full, $planned = $null) {
   $base = [System.IO.Path]::GetFileNameWithoutExtension($ref)
   $system = "$(@($note.Fm['systems'])[0])"
   $needsYou = {
@@ -73,6 +75,8 @@ function Invoke-PlanBuild([string]$ref, $note, [string]$full) {
 
   # The plan vault: a folder next to the inbox vault, like the registry's Vault column.
   $planName = "$($note.Fm['plan'])".Trim()
+  # A planned system's own vault (the registry's Vault column) is its plan vault by default.
+  if (-not $planName -and $planned -and $planned.Vault) { $planName = "$($planned.Vault)" }
   $planDir = $null
   if ($planName) {
     if ($planName -match '(^|[\\/])\.\.([\\/]|$)' -or [System.IO.Path]::IsPathRooted($planName)) { return & $needsYou "plan folder $planName must be a folder next to the inbox vault" }
@@ -89,6 +93,7 @@ function Invoke-PlanBuild([string]$ref, $note, [string]$full) {
     Log "  ${ref}: continuing the saved plan for $system in Plane"
     return New-BuildInPlane $ref $note $full $system $planName $saved.roadmap "$($saved.session)" $null $resumePath $standards $needsYou
   }
+  $ownIdent = if ($planned) { "$($planned.Identifier)" } else { '' }
 
   # A plan is a coding job: the daily cap, a usage-limit pause and one per run apply.
   # Waiting leaves the note ready, so the next scan tries again.
@@ -156,7 +161,7 @@ Write /job/roadmap.json and nothing else:
   "not_covered": [ { "id": "BAK-01", "why": "..." } ] }
 ``````
 
-- name: the system's name. identifier: 2-10 capital letters and digits, starting with a letter, short.
+- name: the system's name. identifier: $(if ($ownIdent) { "``$ownIdent`` (its Plane project exists already)." } else { '2-10 capital letters and digits, starting with a letter, short.' })
 - repo: $repoRule. visibility: $visRule.
 - modules: in build order; each module a phase that leaves something working. Items in order; each one
   pull request's worth of work. At most $MaxRoadmapItems items in all.
@@ -205,13 +210,19 @@ exit 0
     $rmPath = Join-Path $jobDir 'roadmap.json'
     $rm = if (Test-Path $rmPath) { try { Get-Content -Raw $rmPath | ConvertFrom-Json } catch { $null } } else { $null }
     if (-not $rm) { return & $needsYou "the plan run wrote no usable roadmap.json (session $sid)" }
-    $why = Test-Roadmap $rm
+    $ownId = $null
+    if ($ownIdent) {
+      # A planned system keeps its project: its identifier wins over the planner's.
+      if ($rm -is [psobject]) { $rm | Add-Member -NotePropertyName identifier -NotePropertyValue $ownIdent -Force }
+      $ownId = "$((Get-Project $ownIdent).id)"
+    }
+    $why = Test-Roadmap $rm $ownIdent
     if ($why) { return & $needsYou "the roadmap is not usable: $why (session $sid)" }
 
     # --- create it in Plane. The roadmap is saved first: if Plane stops part-way, what
     # exists is kept and setting the note ready again continues from there.
     New-Item -ItemType Directory -Force -Path (Split-Path $resumePath) | Out-Null
-    Write-Utf8 $resumePath (@{ ref = $ref; session = $sid; roadmap = $rm; projectId = $null } | ConvertTo-Json -Depth 12)
+    Write-Utf8 $resumePath (@{ ref = $ref; session = $sid; roadmap = $rm; projectId = $ownId } | ConvertTo-Json -Depth 12)
     return New-BuildInPlane $ref $note $full $system $planName $rm $sid $cj $resumePath $standards $needsYou
   } finally {
     foreach ($fn in 'prompt.md', 'claude.json', 'roadmap.json', 'result.md') { $p = Join-Path $jobDir $fn; if (Test-Path $p) { Copy-Item $p $sessDir -Force } }

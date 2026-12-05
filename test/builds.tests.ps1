@@ -69,6 +69,7 @@ try {
 | System | Name | Repo | Plane project | Vault |
 |---|---|---|---|---|
 | alpha | Alpha | `o/alpha` | `ALP` | - |
+| planned | Planned | - (planned) | `PLN` | - |
 
 ## Other notes
 
@@ -307,6 +308,28 @@ kept
     -not (Test-Path (Join-Path $cfgDir 'builds\half.json')) -and (Test-Path (Join-Path $cfgDir 'builds\half.roadmap.json')) -and
     ([regex]::Matches($n, '%%m1/i1%%')).Count -eq 1)
   Check "plan: build items are not read as linked to a ticket note" (@($hp.issues | Where-Object { $_.external_source -eq 'vault-loop' }).Count -eq 1)
+
+  # --- a planned system (registry row without a repo, empty project): planned into it ------
+  $projCount = @((Dump).projects).Count
+  $rPl = Roadmap; $rPl.identifier = 'XYZ'
+  Write-Note 'Wishlist/Planned.md' ($idea -replace 'systems: \[news\]', 'systems: [planned]')
+  Triage 'Wishlist/Planned.md'
+  Remove-Item (Join-Path $cfgDir 'state.json') -ErrorAction SilentlyContinue
+  $out = Run (Fixture 'planned' $rPl)
+  $pl = Proj 'PLN'
+  $n = Note 'Wishlist/Planned.md'
+  $regTxt = [System.IO.File]::ReadAllText((Join-Path $vault 'Systems.md'))
+  Check "plan: a planned system's idea -> roadmap in its existing project, its identifier kept, no new project or row" (
+    @((Dump).projects).Count -eq $projCount -and -not (Proj 'XYZ') -and @($pl.issues).Count -eq 3 -and
+    @($pl.issues | Where-Object name -match '^Build plan').Count -eq 1 -and @($pl.modules).Count -eq 2 -and
+    $n -match '(?m)^status: queued$' -and $n -match '(?m)^plane: \[PLN-1\]$' -and $n -match '- \[ \] Fetch one source %%m1/i1%%' -and
+    ([regex]::Matches($regTxt, '(?m)^\| planned \|')).Count -eq 1)
+  Write-Note 'Wishlist/Planned again.md' ($idea -replace 'systems: \[news\]', 'systems: [planned]')
+  $planCalls = @(Calls | Where-Object step -eq 'plan').Count
+  Triage 'Wishlist/Planned again.md'
+  $out = Run (Fixture 'planned' $rPl)
+  Check "plan: a planned system that already has a Build plan -> an ordinary ticket, no second plan" (
+    @(Calls | Where-Object step -eq 'plan').Count -eq $planCalls -and @((Proj 'PLN').issues | Where-Object external_id -eq 'Wishlist/Planned again.md#planned').Count -eq 1)
 
   # --- Phase 5 task 5: approving the Build plan creates the repo, once ---------------------
   . (Join-Path $root 'pc\builds.ps1')

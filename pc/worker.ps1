@@ -373,6 +373,12 @@ try {
 
     # An idea for one system not in the registry yet: the plan step makes its roadmap (pc\builds.ps1).
     if ($type -eq 'idea' -and $systems.Count -eq 1 -and $unknown.Count -eq 1 -and $status -eq 'ready') { return Invoke-PlanBuild $ref $note $full }
+    # The same for a system the registry lists as planned: no repo yet, and its Plane project
+    # holds no Build plan. The roadmap goes into that project.
+    if ($type -eq 'idea' -and $systems.Count -eq 1 -and $known.Count -eq 1 -and -not $known[0].Repos.Count -and $status -eq 'ready') {
+      $pp = Get-Project $known[0].Identifier
+      if ($pp -and -not (Test-BuildProject $pp)) { return Invoke-PlanBuild $ref $note $full $known[0] }
+    }
     if (-not $systems.Count -or $unknown.Count) {
       $why = if (-not $systems.Count) { 'needs you: systems: is empty - which system is this for?' } else { "needs you: not in the registry: $($unknown -join ', ')" }
       Update-Note $full $note @{ status = 'open' } $why

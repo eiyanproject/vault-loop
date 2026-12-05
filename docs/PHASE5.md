@@ -24,6 +24,12 @@ Write an idea note in the inbox vault (`docs/PHASE1.md`):
   `Roadmap.md` is read first), `repo: owner/name` (else the loop's GitHub owner
   plus the system id), `visibility: public` or `private` (else private)
 
+**A planned system** (a registry row whose Repo is `-`, with its Plane project
+already made and still holding no Build plan) is started the same way: name it in
+`systems:`. The plan goes into that project: its identifier is kept, no second
+project or registry row is made, and `plan:` defaults to the row's Vault. Once
+the project has a Build plan, an idea naming that system is an ordinary ticket.
+
 Triage queues a **plan** run instead of setting the note back to `idea`. It is a
 coding job: the daily cap, a usage-limit pause and one per run apply, and a
 plan that has to wait leaves the note `ready` so the next scan retries it.
