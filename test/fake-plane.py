@@ -103,6 +103,13 @@ class H(BaseHTTPRequestHandler):
                 return self.send(404, {"detail": "not found"})
             item["comments"] = [c for c in item.get("comments", []) if c.get("created_by") != b.get("created_by")]
             return self.send(200, {"comments": len(item["comments"])})
+        if path == "/_unlink_module" and method == "POST":
+            # test only: take an item out of every module of its project
+            b = self.body()
+            proj = next((p for p in STORE["projects"] if p["id"] == b.get("project")), None)
+            for m in (proj or {}).get("modules", []):
+                m["issue_ids"] = [i for i in m["issue_ids"] if i != b.get("issue")]
+            return self.send(200, {})
         if path == "/_deny_project_create" and method == "POST":
             DENY["create"] = bool(self.body().get("on"))
             return self.send(200, DENY)

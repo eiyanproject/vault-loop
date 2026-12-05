@@ -688,6 +688,7 @@ kept
   Api5 PATCH "/projects/$($np.id)/issues/$(NbId 4)/" @{ start_date = '2026-12-04'; target_date = '2026-12-04' } | Out-Null
   function ModOf([int]$k) { @((Proj 'NB').modules)[$k] }
   SetAll 'Proposed' 'Proposed' 'Proposed' 'Done' 'Needs you'
+  Api5 POST "/projects/$($np.id)/modules/$((ModOf 0).id)/module-issues/" @{ issues = @(NbId 1) } | Out-Null   # a Build plan linked by hand
   Update-BuildModules (Proj 'NB')
   Check "modules: nothing started -> planned, dates from the items, the gate in Needs you does not start module 2" (
     (ModOf 0).status -eq 'planned' -and (ModOf 0).start_date -eq '2026-12-02' -and (ModOf 0).target_date -eq '2026-12-04' -and (ModOf 1).status -eq 'planned')
@@ -700,6 +701,7 @@ kept
   SetAll 'Done' 'Done' 'Done' 'Done' 'Done'
   Update-BuildModules (Proj 'NB')
   Check "modules: the gate Done too -> the last module completed" ((ModOf 1).status -eq 'completed')
+  Invoke-RestMethod -Method Post "$($plane.Url)/_unlink_module" -ContentType 'application/json' -Body (@{ project = $np.id; issue = (NbId 1) } | ConvertTo-Json) | Out-Null
 
   SetAll 'Done' 'Proposed' 'Needs you' 'Done' 'Needs you'
   Check "chain: any build item in Needs you stops the chain (a later one)" ($null -eq (Next))

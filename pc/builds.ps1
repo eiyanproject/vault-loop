@@ -523,8 +523,9 @@ function Add-BuildRelations($proj, $item, [int]$m, [int]$i, $decisions) {
 
 # Each Module of a project: start and target dates from its items' dates, the owner as lead,
 # and a status from its items: completed when every item is Done and every roadmap line of
-# the Module has its item, in-progress once one has started (or is done), else planned. The
-# Release gate counts only toward completed. Writes only what changed; never throws.
+# the Module has its item, in-progress once one has started (or is done), else planned. Only
+# the build's own items count (not a Build plan linked to it); the Release gate counts only
+# toward completed. Writes only what changed; never throws.
 function Update-BuildModules($proj) {
   try {
     $mods = @(Get-All "/projects/$($proj.id)/modules/")
@@ -535,7 +536,8 @@ function Update-BuildModules($proj) {
     if ($row) { $rp = Get-RoadmapPath $row.System; if (Test-Path -LiteralPath $rp) { $rmMods = @((Get-Content -Raw -LiteralPath $rp | ConvertFrom-Json).roadmap.modules | Where-Object { $null -ne $_ }) } }
     $own = Get-OwnerAssignees "$($proj.id)" 'Proposed'
     foreach ($pm in $mods) {
-      $its = @(Get-All "/projects/$($proj.id)/modules/$($pm.id)/module-issues/")
+      # Only the build's own items (roadmap items, the gate): not a Build plan or a ticket linked by hand.
+      $its = @(Get-All "/projects/$($proj.id)/modules/$($pm.id)/module-issues/" | Where-Object { $_.external_source -eq 'vault-loop-build' })
       $work = @($its | Where-Object { "$($_.external_id)" -notmatch '/gate$' })
       $st = @($work | ForEach-Object { $names["$($_.state)"] })
       $want = $rmMods | Where-Object { "$($_.name)" -eq "$($pm.name)" } | Select-Object -First 1
