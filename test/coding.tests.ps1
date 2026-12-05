@@ -78,7 +78,7 @@ try {
     @{ n8nUrl = $n8n.Url; planeUrl = $plane.Url; planeWebUrl = 'https://plane.example.test'; workspace = 'ws'; vault = $vault
        registry = 'Systems.md'; docker = (Join-Path $root 'test\fake-docker.ps1'); maxCodingPerDay = $cap; vaultsRoot = $dir
        metricsUrls = @("$($n8n.Url)/vmA", "$($n8n.Url)/vmB"); ntfyUrl = "$($n8n.Url)/ntfy/topic"; stopPollSeconds = 1
-       checkoutsRoot = (Join-Path $dir 'checkouts') } |
+       checkoutsRoot = (Join-Path $dir 'checkouts'); owner = 'owner' } |
       ForEach-Object { if ($script:stdDir) { $_.standards = $script:stdDir }; $_ } |
       ConvertTo-Json | Set-Content -Path (Join-Path $cfgDir 'config.json') -Encoding utf8
   }
@@ -146,6 +146,7 @@ try {
   $out = Run 'ok'
   $nt = @(Captures | Where-Object { $_.path -eq '/ntfy/topic' -and [uri]::UnescapeDataString($_.query) -match 'title=Needs you: BET-1' })
   Check "alert: needs you, high priority, links the item" ($nt.Count -eq 1 -and $nt[0].query -match 'priority=high' -and [uri]::UnescapeDataString($nt[0].query) -match 'click=https://plane.example.test/ws/browse/BET-1/')
+  Check "owner: an item moved to Needs you is assigned to the owner" (@((Item 'BET' 1).assignees) -contains 'u-owner')
   Check "two repos: Needs you, asks which, no containers" ((StateOf 'BET' 1) -eq 'Needs you' -and (@((Item 'BET' 1).comments)[0].comment_html -match 'which one') -and @(Calls | Where-Object step).Count -eq $before)
 
   $i4 = New-ApprovedItem 'ALP' 'Nothing to do' $null

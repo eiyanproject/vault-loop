@@ -416,6 +416,7 @@ try {
     if ($name.Length -gt 200) { $name = $name.Substring(0, 200).TrimEnd() }
     $body = @{ name = $name; description_html = $html; state = $state.id; labels = $labels; priority = $prio
                external_source = 'vault-loop'; external_id = $ext }
+    $own = Get-OwnerAssignees "$($proj.id)" 'Proposed'; if ($own) { $body.assignees = $own }
     $r = Invoke-Plane POST "/projects/$($proj.id)/issues/" $body -Allow 409
     if ($r -and $r.PSObject.Properties.Name -contains 'HttpAllowed' -and $r.HttpAllowed -eq 409) {
       $q = [uri]::EscapeDataString($ext)
@@ -668,7 +669,16 @@ try {
 
   function Set-ItemState($proj, $item, [string]$name) {
     $st = @(Get-All "/projects/$($proj.id)/states/") | Where-Object { $_.name -eq $name } | Select-Object -First 1
-    if ($st) { Invoke-Plane PATCH "/projects/$($proj.id)/issues/$($item.id)/" @{ state = $st.id } | Out-Null }
+    if ($st) {
+      $b = @{ state = $st.id }
+      $own = Get-OwnerAssignees "$($proj.id)" $name
+      if ($own) {
+        # PATCH replaces the list: keep whoever is assigned already.
+        $cur = @(if ($item.PSObject.Properties.Name -contains 'assignees') { @($item.assignees) | ForEach-Object { if ($_ -is [string]) { $_ } else { "$($_.id)" } } })
+        if ($cur -notcontains $own[0]) { $b.assignees = @($cur + $own | Where-Object { $_ }) }
+      }
+      Invoke-Plane PATCH "/projects/$($proj.id)/issues/$($item.id)/" $b | Out-Null
+    }
   }
   function Add-ItemComment($proj, $item, [string]$text) {
     Invoke-Plane POST "/projects/$($proj.id)/issues/$($item.id)/comments/" @{ comment_html = '<p>' + ((ConvertTo-Html $text) -replace "`n", '<br>') + '</p>' } | Out-Null

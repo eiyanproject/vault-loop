@@ -202,6 +202,37 @@ function Get-Me() {
   return $script:planeMe
 }
 
+# --- The owner: items that wait on them are assigned to them ---------------------------
+# Config "owner" is the owner's Plane display name (or email, or full name). An item the loop creates in,
+# or moves to, one of $OwnerStates gets the owner as its assignee; the owner is made a
+# project member first, as Plane assigns only members. No "owner" -> nobody is assigned.
+# Assigning never stops the loop: a failure is logged and the item goes on unassigned.
+$OwnerStates = @('Proposed', 'Needs you', 'In review')
+function Get-OwnerAssignees([string]$projectId, [string]$stateName) {
+  if ($stateName -notin $OwnerStates) { return $null }
+  $want = if ($cfg -and $cfg.PSObject.Properties.Name -contains 'owner') { "$($cfg.owner)".Trim() } else { '' }
+  if (-not $want -or -not $projectId) { return $null }
+  try {
+    if (-not $script:ownerId) {
+      $m = @(Get-All '/members/') | ForEach-Object { if ($_.PSObject.Properties.Name -contains 'member' -and $_.member) { $_.member } else { $_ } } |
+        Where-Object { "$($_.display_name)" -eq $want -or "$($_.email)" -eq $want -or "$($_.first_name) $($_.last_name)".Trim() -eq $want } | Select-Object -First 1
+      if (-not $m) { throw "no workspace member is named $want" }
+      $script:ownerId = "$($m.id)"
+    }
+    if (-not $script:ownerIn) { $script:ownerIn = @{} }
+    if (-not $script:ownerIn[$projectId]) {
+      if (-not (@(Get-All "/projects/$projectId/project-members/") | Where-Object { "$($_.id)" -eq $script:ownerId -or "$($_.member)" -eq $script:ownerId })) {
+        Invoke-Plane POST "/projects/$projectId/project-members/" @{ member = $script:ownerId; role = 20 } | Out-Null
+      }
+      $script:ownerIn[$projectId] = $true
+    }
+    return ,@($script:ownerId)
+  } catch {
+    if (Get-Command Log -ErrorAction SilentlyContinue) { Log "  (could not assign the owner ${want}: $($_.Exception.Message))" }
+    return $null
+  }
+}
+
 # Makes sure one project has the loop's states and labels. Applies directly (no plan
 # mode; setup-plane.ps1 is the plan-first path). Reuses Plane's own "Done", makes
 # "Proposed" the default. Idempotent; returns what it created, e.g. 'state Approved'.

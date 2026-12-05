@@ -89,7 +89,7 @@ kept
   function Set-Config([int]$cap) {
     @{ n8nUrl = $n8n.Url; planeUrl = $plane.Url; planeWebUrl = 'https://plane.example.test'; workspace = 'ws'; vault = $vault
        registry = 'Systems.md'; docker = (Join-Path $root 'test\fake-docker.ps1'); maxCodingPerDay = $cap; vaultsRoot = $dir
-       ntfyUrl = "$($n8n.Url)/ntfy/topic"; standards = $stdDir } |
+       ntfyUrl = "$($n8n.Url)/ntfy/topic"; standards = $stdDir; owner = 'owner' } |
       ConvertTo-Json | Set-Content -Path (Join-Path $cfgDir 'config.json') -Encoding utf8
   }
   $env:FAKE_DOCKER_ROOT = $dockerRoot
@@ -331,6 +331,9 @@ kept
   Check "plan: setting it ready again continues the same plan (no new Claude run), not a plain ticket" (
     @(Calls | Where-Object step -eq 'plan').Count -eq $planCalls -and @((Proj 'PLN').issues | Where-Object external_id -eq 'Wishlist/Planned.md#planned').Count -eq 1 -and $out -match 'continued after the earlier stop')
   $pl = Proj 'PLN'
+  $own = { param($i) @($i.assignees) -contains 'u-owner' }
+  Check "owner: the Build plan, decisions and gate wait on the owner and are assigned to them" (
+    @($pl.issues).Count -eq 3 -and @($pl.issues | Where-Object { -not (& $own $_) }).Count -eq 0)
   $n = Note 'Wishlist/Planned.md'
   $regTxt = [System.IO.File]::ReadAllText((Join-Path $vault 'Systems.md'))
   Check "plan: a planned system's idea -> roadmap in its existing project, its identifier kept, no new project or row" (

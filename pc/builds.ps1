@@ -291,6 +291,7 @@ function New-BuildInPlane([string]$ref, $note, [string]$full, [string]$system, [
       if ($old) { return $old }
       $b = @{ name = $name; description_html = $html; state = $states[$state]; labels = @($labelNames | ForEach-Object { $labels[$_] } | Where-Object { $_ })
               priority = $(if ($priority) { $priority } else { 'none' }); external_source = $src; external_id = $ext }
+      $own = Get-OwnerAssignees $pid_ $state; if ($own) { $b.assignees = $own }
       $r = Invoke-Plane POST "/projects/$pid_/issues/" $b
       $have["$src|$ext"] = $r; $script:madeNow++
       return $r
@@ -458,8 +459,10 @@ function Add-BuildLineItem($row, [string]$mi) {
   if (-not $proj) { throw "Plane has no project $($row.Identifier) for $($row.System)" }
   $ext = "$($proj.identifier)/$mi"
   $state = (@(Get-All "/projects/$($proj.id)/states/") | Where-Object { $_.name -eq 'Proposed' } | Select-Object -First 1).id
-  $r = Invoke-Plane POST "/projects/$($proj.id)/issues/" @{ name = "$($it.name)"; description_html = (Get-BuildItemHtml $it $mod); state = $state
-                                                            priority = 'none'; external_source = 'vault-loop-build'; external_id = $ext } -Allow 409
+  $b = @{ name = "$($it.name)"; description_html = (Get-BuildItemHtml $it $mod); state = $state
+          priority = 'none'; external_source = 'vault-loop-build'; external_id = $ext }
+  $own = Get-OwnerAssignees "$($proj.id)" 'Proposed'; if ($own) { $b.assignees = $own }
+  $r = Invoke-Plane POST "/projects/$($proj.id)/issues/" $b -Allow 409
   if ($r -and $r.PSObject.Properties.Name -contains 'HttpAllowed' -and $r.HttpAllowed -eq 409) {
     # Made by an earlier run that stopped before writing the note back.
     $r = Invoke-Plane GET "/projects/$($proj.id)/issues/?external_id=$([uri]::EscapeDataString($ext))&external_source=vault-loop-build"
@@ -687,7 +690,9 @@ function Add-ProposedItems($proj, [object[]]$list) {
   foreach ($p in @($list | Where-Object { $_ -is [System.Management.Automation.PSCustomObject] -and "$($_.name)".Trim() } | Select-Object -First $MaxProposedItems)) {
     $name = "$($p.name)".Trim()
     if ($name.Length -gt 200) { $name = $name.Substring(0, 200) }
-    $r = Invoke-Plane POST "/projects/$($proj.id)/issues/" @{ name = $name; description_html = "<p>$(ConvertTo-Html "$($p.description)")</p>"; state = $state; priority = 'none' }
+    $b = @{ name = $name; description_html = "<p>$(ConvertTo-Html "$($p.description)")</p>"; state = $state; priority = 'none' }
+    $own = Get-OwnerAssignees "$($proj.id)" 'Proposed'; if ($own) { $b.assignees = $own }
+    $r = Invoke-Plane POST "/projects/$($proj.id)/issues/" $b
     $keys += "$($proj.identifier)-$($r.sequence_id)"
   }
   return $keys

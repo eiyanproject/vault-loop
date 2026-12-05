@@ -266,6 +266,7 @@ by the install):
 | `stopPollSeconds` | 60 | how often a running item's state is checked |
 | `autoMergeWaitSeconds` | 7200 | how long an auto-merge waits for running checks |
 | `checkoutsRoot` | the folder holding the vault-loop checkout | where Merge-with-no-PR looks for a system's local checkout (`docs/PHASE4.md`) |
+| `owner` | none (nobody assigned) | the owner's Plane display name, email or full name. Every item the loop creates in, or moves to, **Proposed**, **Needs you** or **In review** is assigned to them (others already assigned are kept), and they are made a member of the project first. A failure to assign is logged and never stops the run |
 
 `state.json` keys added here (the worker's own; do not edit unless stuck):
 
