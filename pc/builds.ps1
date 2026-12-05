@@ -270,6 +270,10 @@ function New-BuildInPlane([string]$ref, $note, [string]$full, [string]$system, [
       Invoke-Plane POST "/projects/$pid_/project-members/" @{ member = $me.id; role = 15 } | Out-Null
     }
     Initialize-LoopProject $pid_ | Out-Null
+    # A project made before its plan (a planned system) may have Modules switched off.
+    if ($proj.PSObject.Properties.Name -contains 'module_view' -and -not $proj.module_view) {
+      Invoke-Plane PATCH "/projects/$pid_/" @{ module_view = $true } | Out-Null
+    }
     $states = @{}; foreach ($x in @(Get-All "/projects/$pid_/states/")) { $states[$x.name] = $x.id }
     $labels = @{}; foreach ($x in @(Get-All "/projects/$pid_/labels/")) { $labels[$x.name] = $x.id }
     $url = { param($seq) "$($cfg.planeWebUrl)/$($cfg.workspace)/browse/$ident-$seq/" }

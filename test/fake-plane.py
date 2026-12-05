@@ -161,12 +161,19 @@ class H(BaseHTTPRequestHandler):
                 if any(p["identifier"] == ident for p in STORE["projects"]):
                     return self.send(409, {"identifier": "The project identifier is already taken"})
                 p = {"id": str(uuid.uuid4()), "name": b["name"], "identifier": ident, "labels": [],
+                     "module_view": bool(b.get("module_view", True)),
                      "members": ["u-owner"], "issues": [], "modules": [],
                      "states": [{"id": str(uuid.uuid4()), "name": n, "group": g, "default": d, "color": "#000000"}
                                 for n, g, d in DEFAULT_STATES]}
                 STORE["projects"].append(p)
                 return self.send(201, public(p))
         proj = next((p for p in STORE["projects"] if p["id"] == rest[0]), None)
+        if proj is not None and len(rest) == 1 and method == "PATCH":
+            b = self.body()
+            for k in ("module_view", "cycle_view", "name"):
+                if k in b:
+                    proj[k] = b[k]
+            return self.send(200, public(proj))
         if proj is None or len(rest) < 2 or rest[1] not in ("states", "labels", "project-members", "issues", "modules"):
             return self.send(404, {"detail": "not found"})
         kind = rest[1]
@@ -187,6 +194,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, page([pub(m) for m in proj["modules"]]))
             if len(rest) == 2 and method == "POST":
                 b = self.body()
+                if not proj.get("module_view", True):
+                    return self.send(400, {"non_field_errors": ["Modules are not enabled for this project"]})
                 if not b.get("name"):
                     return self.send(400, {"name": ["This field is required."]})
                 mod = {"id": str(uuid.uuid4()), "project": proj["id"], "issue_ids": [], **b}

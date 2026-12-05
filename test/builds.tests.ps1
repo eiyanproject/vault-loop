@@ -311,6 +311,9 @@ kept
 
   # --- a planned system (registry row without a repo, empty project): planned into it ------
   $projCount = @((Dump).projects).Count
+  # Made before its plan, with Modules off (like a real planned project): the plan turns them on.
+  Invoke-RestMethod -Method Patch "$($plane.Url)/api/v1/workspaces/ws/projects/$((Proj 'PLN').id)/" -Headers @{ 'X-Api-Key' = $planeToken } `
+    -ContentType 'application/json' -Body '{"module_view": false}' | Out-Null
   $rPl = Roadmap; $rPl.identifier = 'XYZ'
   Write-Note 'Wishlist/Planned.md' ($idea -replace 'systems: \[news\]', 'systems: [planned]')
   Triage 'Wishlist/Planned.md'
