@@ -48,6 +48,9 @@ real Plane, queue, container, Claude or scheduled task).
   **Merge**, or an item of a build whose approved Build plan carries a non-bot
   comment that is exactly `auto-merge` (the worker moves it to Merge itself and
   re-checks the comment before merging), and only in that system's registry repo.
+  The owner's move to Merge of an item with no PR pushes the PC checkout's
+  unpushed commits on the default branch instead: fast-forward only, never forced
+  (`docs/PHASE4.md`).
   The Release gate (label `release-gate`) is never coded. The worker re-reads the item's state from Plane's API
   before merging, so a forged webhook can't merge. Claude never merges.
 - Phase 5 (`docs/PHASE5.md`): the planner and the dispatcher start only what

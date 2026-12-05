@@ -58,7 +58,8 @@ the daily cap or a usage-limit pause.
 | Merged (or you had already merged it on GitHub) | **Done**, note done | done |
 | Conflicts, failed or running checks, PR closed | **Needs you**, reason as a comment | done |
 | Auto-merge of a build item, checks still running | stays in **Merge**, retried later (`docs/PHASE5.md`) | done |
-| No PR linked, several, or one outside the system's repo | **Needs you**, nothing merged | done |
+| No PR linked, and the PC's checkout has unpushed commits | pushed to GitHub (below), **Done**, note done | done |
+| No PR and nothing to push, several PRs, or one outside the system's repo | **Needs you**, nothing merged | done |
 | The merge step fails (GitHub error) | **Needs you**, error as a comment | failed |
 | Item not in Merge any more | unchanged | done, skipped |
 
@@ -67,6 +68,28 @@ The merge container's exit codes: 0 merged (or already merged), 5 conflicts,
 From **Needs you**, fix the cause and move the item to **Merge** again. Merging
 on GitHub yourself still works: move the item to Done afterwards, or to Merge,
 which notices it is merged and only tidies up.
+
+**Merge with no PR pushes what is on the PC.** A ticket's work may be commits
+made on this PC and never pushed (by you, or an earlier session); a coding run
+can't see those, since it clones from GitHub. Moving such an item to **Merge**
+makes the worker (on the PC, no container, no Claude):
+
+1. find the system's local checkout: a top-level folder under `checkoutsRoot`
+   (`config.json`; default the folder holding the vault-loop checkout,
+   `Documents\Claudecode`) whose `origin` is the registry repo. None, or more than
+   one: **Needs you**
+2. `git fetch`, then check that the default branch (`origin/HEAD`, else `main`)
+   has commits GitHub doesn't, and that GitHub's branch is an ancestor of it
+3. `git push origin <branch>`: a fast-forward, **never a force push**. A diverged
+   branch goes to **Needs you** ("pull and resolve it there"); nothing to push
+   goes to **Needs you** too
+4. the item goes to **Done** with a comment listing the pushed commits, the note
+   to `done`, and the phone gets **Pushed: `<item>`**
+
+It uses the same GitHub token as the merge step (`github-token`, else `gh auth
+token`), passed to git as an HTTP header in the environment, never on the
+command line. Only your own move to Merge does this; an auto-merge always has its
+PR. Nothing is deployed: that stays yours.
 
 The registry (`docs/PHASE1.md` section 3) needs a `Repo` column with exactly one
 backticked `owner/name` per system that takes coding jobs, and may have a
@@ -134,6 +157,7 @@ ntfy token that may publish to that topic, asked for at a hidden prompt):
 |---|---|---|
 | A PR was opened | PR ready: `<item>` (opens the PR) | default |
 | A PR was merged from Plane | Merged: `<item>` (opens the PR) | default |
+| Merge with no PR pushed the PC's local commits | Pushed: `<item>` (opens the item) | default |
 | A merge was refused or failed | Needs you: `<item>` (opens the item) | high |
 | An item went to Needs you (question, no change, several repos) | Needs you: `<item>` (opens the item) | high |
 | A ready note has no or an unknown system | Needs you: `<note>` | high |

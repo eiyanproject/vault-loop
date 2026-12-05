@@ -757,6 +757,9 @@ try {
       if (-not $row -or $row.Repos.Count -ne 1) { return & $needsYou "$($proj.identifier) has no single repo in the registry" 'done' }
       $prs = @(Get-All "/projects/$($proj.id)/issues/$($item.id)/links/" | ForEach-Object { "$($_.url)".TrimEnd('/') } |
                Where-Object { $_ -match '^https://github\.com/[^/]+/[^/]+/pull/\d+$' } | Select-Object -Unique)
+      # No PR: the work may be commits made on this PC and never pushed. Your move to Merge
+      # pushes them (never for an auto-merge, which always has its PR).
+      if ($prs.Count -eq 0 -and -not $Auto) { return Invoke-LocalPush $row $proj $item $key $itemUrl $needsYou }
       if ($prs.Count -eq 0) { return & $needsYou 'no pull request is linked on the item' 'done' }
       if ($prs.Count -gt 1) { return & $needsYou "several pull requests are linked ($($prs -join ', ')): remove all but one" 'done' }
       $prUrl = $prs[0]
@@ -826,6 +829,72 @@ esac
       if ($err.Length -gt 1500) { $err = $err.Substring(0, 1500) + '...' }
       return & $needsYou $err 'failed'
     }
+  }
+
+  # ---- Merge with no PR: push the PC's unpushed commits ----
+  # The folders searched for a system's local checkout: config checkoutsRoot, else the folder
+  # that holds this vault-loop checkout (Documents\Claudecode).
+  $checkoutsRoot = if ($cfg.checkoutsRoot) { $cfg.checkoutsRoot } else { Split-Path (Split-Path $PSScriptRoot) }
+
+  # git on this PC, the GitHub token as an HTTP header from the environment (never on the
+  # command line, never prompting). Returns @{ Code; Out }.
+  function Invoke-Git([string]$path, [string[]]$gitArgs, [string]$token) {
+    $keep = @{}
+    $set = @{ GIT_TERMINAL_PROMPT = '0' }
+    if ($token) {
+      $b64 = [Convert]::ToBase64String([System.Text.Encoding]::ASCII.GetBytes("x-access-token:$token"))
+      $set += @{ GIT_CONFIG_COUNT = '1'; GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraheader'; GIT_CONFIG_VALUE_0 = "AUTHORIZATION: basic $b64" }
+    }
+    foreach ($k in $set.Keys) { $keep[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $set[$k]) }
+    try {
+      $out = & git -C $path @gitArgs 2>&1 | Out-String
+      return @{ Code = $LASTEXITCODE; Out = $out.Trim() }
+    } finally { foreach ($k in $keep.Keys) { [Environment]::SetEnvironmentVariable($k, $keep[$k]) } }
+  }
+
+  # The top-level folders under $checkoutsRoot whose origin is github.com/<repo> (any URL form).
+  function Find-Checkouts([string]$repo) {
+    $want = [regex]::Escape($repo.ToLowerInvariant())
+    return @(Get-ChildItem -LiteralPath $checkoutsRoot -Directory -ErrorAction SilentlyContinue | Where-Object {
+      (Test-Path -LiteralPath (Join-Path $_.FullName '.git')) -and
+      ((& git -C $_.FullName remote get-url origin 2>$null) -replace '\\', '/').ToLowerInvariant() -match "[/:]$want(\.git)?/?$"
+    } | ForEach-Object { $_.FullName })
+  }
+
+  # The owner moved an item with no PR to Merge: push the commits the local checkout's default
+  # branch has and GitHub doesn't, as a fast-forward (never a force push), then Done.
+  function Invoke-LocalPush($row, $proj, $item, [string]$key, [string]$itemUrl, [scriptblock]$needsYou) {
+    $repo = "$($row.Repos[0])"
+    $dirs = @(Find-Checkouts $repo)
+    if (-not $dirs.Count) { return & $needsYou "no pull request is linked, and there is no local checkout of $repo in $checkoutsRoot to push from" 'done' }
+    if ($dirs.Count -gt 1) { return & $needsYou "no pull request is linked, and several local checkouts of $repo exist ($($dirs -join ', ')): keep one" 'done' }
+    $path = $dirs[0]
+    $token = Get-Secret 'github-token' 'gh auth token'
+    if (-not $token) { throw "no GitHub token: put one in $ConfigDir\github-token or sign in with gh" }
+    $f = Invoke-Git $path @('fetch', '-q', 'origin') $token
+    if ($f.Code -ne 0) { throw "git fetch in $path failed: $($f.Out)" }
+    $h = Invoke-Git $path @('symbolic-ref', '--short', 'refs/remotes/origin/HEAD') $null
+    $branch = if ($h.Code -eq 0 -and $h.Out -match '^origin/(.+)$') { $Matches[1] } else { 'main' }
+    if ((Invoke-Git $path @('rev-parse', '--verify', '-q', "refs/heads/$branch") $null).Code -ne 0) {
+      return & $needsYou "no pull request is linked, and $path has no local $branch branch" 'done'
+    }
+    $ahead = [int](Invoke-Git $path @('rev-list', '--count', "origin/$branch..$branch") $null).Out
+    if ($ahead -eq 0) { return & $needsYou "no pull request is linked, and $path has nothing unpushed on $branch" 'done' }
+    if ((Invoke-Git $path @('merge-base', '--is-ancestor', "origin/$branch", $branch) $null).Code -ne 0) {
+      $behind = (Invoke-Git $path @('rev-list', '--count', "$branch..origin/$branch") $null).Out
+      return & $needsYou "$path's $branch and GitHub have diverged ($ahead local, $behind on GitHub): pull and resolve it there, then move it to Merge again" 'done'
+    }
+    $from = (Invoke-Git $path @('rev-parse', '--short', "origin/$branch") $null).Out
+    $to = (Invoke-Git $path @('rev-parse', '--short', $branch) $null).Out
+    $list = (Invoke-Git $path @('log', '--format=%h %s', "origin/$branch..$branch") $null).Out -split "`r?`n" | Where-Object { $_ }
+    $p = Invoke-Git $path @('push', '-q', 'origin', "refs/heads/${branch}:refs/heads/$branch") $token
+    if ($p.Code -ne 0) { throw "git push from $path failed: $($p.Out)" }
+    $what = "pushed $ahead local commit(s) from $path to $repo $branch ($from..$to)"
+    Set-ItemState $proj $item 'Done'
+    Add-ItemComment $proj $item ("vault-loop: $what`n" + (($list | ForEach-Object { "- $_" }) -join "`n"))
+    Update-TicketNote $item @{ status = 'done' } "merged ${key}: $what" $null
+    return @{ status = 'done'; detail = "${key}: $what"
+              alert = @{ title = "Pushed: $key"; msg = "$($item.name): $ahead commit(s) to $repo"; priority = 'default'; tags = 'tada'; click = $itemUrl } }
   }
 
   function Invoke-Coding($job) {

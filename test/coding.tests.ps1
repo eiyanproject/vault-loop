@@ -77,7 +77,8 @@ try {
   function Set-Config([int]$cap) {
     @{ n8nUrl = $n8n.Url; planeUrl = $plane.Url; planeWebUrl = 'https://plane.example.test'; workspace = 'ws'; vault = $vault
        registry = 'Systems.md'; docker = (Join-Path $root 'test\fake-docker.ps1'); maxCodingPerDay = $cap; vaultsRoot = $dir
-       metricsUrls = @("$($n8n.Url)/vmA", "$($n8n.Url)/vmB"); ntfyUrl = "$($n8n.Url)/ntfy/topic"; stopPollSeconds = 1 } |
+       metricsUrls = @("$($n8n.Url)/vmA", "$($n8n.Url)/vmB"); ntfyUrl = "$($n8n.Url)/ntfy/topic"; stopPollSeconds = 1
+       checkoutsRoot = (Join-Path $dir 'checkouts') } |
       ForEach-Object { if ($script:stdDir) { $_.standards = $script:stdDir }; $_ } |
       ConvertTo-Json | Set-Content -Path (Join-Path $cfgDir 'config.json') -Encoding utf8
   }
@@ -304,7 +305,45 @@ try {
   $before = @(Merges).Count
   $iN = MergeItem 'No PR' $null $null
   $out = RunMerge 'ok'
-  Check "no PR linked: Needs you, nothing merged" ((StateOf 'ALP' $iN.sequence_id) -eq 'Needs you' -and @(Merges).Count -eq $before)
+  Check "no PR linked, no local checkout: Needs you, nothing merged" ((StateOf 'ALP' $iN.sequence_id) -eq 'Needs you' -and @(Merges).Count -eq $before -and
+    @((Item 'ALP' $iN.sequence_id).comments | Where-Object comment_html -match 'no local checkout of o/alpha').Count -eq 1)
+
+  # --- Merge with no PR pushes the PC's unpushed commits (a fast-forward, never forced) ---
+  $remote = Join-Path $dir 'remotes/o/alpha.git'; $co = Join-Path $dir 'checkouts/alpha'; $other = Join-Path $dir 'other'
+  function G([string]$path) { & git -C $path -c user.name=t -c user.email=t@t -c init.defaultBranch=main @args 2>&1 | Out-Null }
+  New-Item -ItemType Directory -Force -Path $remote, (Join-Path $dir 'checkouts') | Out-Null
+  G $remote init -q --bare -b main
+  G (Join-Path $dir 'checkouts') clone -q $remote alpha
+  G $co commit -q --allow-empty -m 'first'
+  G $co push -q -u origin main
+  G $co remote set-head origin -a
+  G $co commit -q --allow-empty -m 'local fix'
+  $localSha = (& git -C $co rev-parse main).Trim()
+  Write-Note 'Housekeeping/Push it.md' "---`ntype: housekeeping`nstatus: queued`nsystems: [alpha]`n---`n# Push it`n"
+  $iP = MergeItem 'Push the local fix' $null 'Housekeeping/Push it.md'
+  $out = RunMerge 'ok'
+  $remoteSha = (& git -C $remote rev-parse main).Trim()
+  $cm = (@((Item 'ALP' $iP.sequence_id).comments) | ForEach-Object { [System.Net.WebUtility]::HtmlDecode($_.comment_html) }) -join ' '
+  Check "merge, no PR, local commits: pushed to GitHub's main, item Done" ($remoteSha -eq $localSha -and (StateOf 'ALP' $iP.sequence_id) -eq 'Done' -and @(Merges).Count -eq $before)
+  Check "merge, no PR, local commits: the comment lists them, the note is done, alert Pushed" ($cm -match 'pushed 1 local commit\(s\) from .*alpha to o/alpha main' -and
+    $cm -match 'local fix' -and (Note 'Housekeeping/Push it.md') -match '(?m)^status: done$' -and
+    @(Captures | Where-Object { [uri]::UnescapeDataString($_.query) -match "title=Pushed: ALP-$($iP.sequence_id)" }).Count -eq 1)
+  Check "merge, no PR: no token in the log" (-not ((Get-ChildItem (Join-Path $cfgDir 'logs') | Get-Content -Raw) -match [regex]::Escape($ghToken)))
+
+  $iZ = MergeItem 'Nothing to push' $null $null
+  $out = RunMerge 'ok'
+  Check "merge, no PR, nothing unpushed: Needs you, says so" ((StateOf 'ALP' $iZ.sequence_id) -eq 'Needs you' -and
+    @((Item 'ALP' $iZ.sequence_id).comments | Where-Object comment_html -match 'nothing unpushed on main').Count -eq 1)
+
+  G $dir clone -q $remote other
+  G $other commit -q --allow-empty -m 'someone else'
+  G $other push -q origin main
+  G $co commit -q --allow-empty -m 'mine'
+  $iD = MergeItem 'Diverged' $null $null
+  $out = RunMerge 'ok'
+  Check "merge, no PR, diverged: Needs you, nothing pushed (no force)" ((StateOf 'ALP' $iD.sequence_id) -eq 'Needs you' -and
+    (& git -C $remote log --format=%s -1 main).Trim() -eq 'someone else' -and
+    @((Item 'ALP' $iD.sequence_id).comments | Where-Object comment_html -match 'have diverged \(1 local, 1 on GitHub\)').Count -eq 1)
   $iX = MergeItem 'Other repo' 'https://github.com/someone/else/pull/1' $null
   $out = RunMerge 'ok'
   Check "PR in another repo: Needs you, nothing merged" ((StateOf 'ALP' $iX.sequence_id) -eq 'Needs you' -and @(Merges).Count -eq $before -and @((Item 'ALP' $iX.sequence_id).comments | Where-Object comment_html -match 'someone/else').Count -eq 1)

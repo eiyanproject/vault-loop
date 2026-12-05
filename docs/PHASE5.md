@@ -257,6 +257,7 @@ by the install):
 | `maxCodingPerDay` | 3 | coding starts a day; plans of new systems and dispatcher starts count |
 | `stopPollSeconds` | 60 | how often a running item's state is checked |
 | `autoMergeWaitSeconds` | 7200 | how long an auto-merge waits for running checks |
+| `checkoutsRoot` | the folder holding the vault-loop checkout | where Merge-with-no-PR looks for a system's local checkout (`docs/PHASE4.md`) |
 
 `state.json` keys added here (the worker's own; do not edit unless stuck):
 
