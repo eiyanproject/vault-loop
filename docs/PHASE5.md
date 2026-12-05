@@ -28,7 +28,9 @@ Write an idea note in the inbox vault (`docs/PHASE1.md`):
 already made and still holding no Build plan) is started the same way: name it in
 `systems:`. The plan goes into that project: its identifier is kept, no second
 project or registry row is made, and `plan:` defaults to the row's Vault. Once
-the project has a Build plan, an idea naming that system is an ordinary ticket.
+the project has a Build plan, an idea naming that system is an ordinary ticket,
+unless a plan for it stopped part-way (`builds\<system>.json` is still there):
+then setting the note ready again continues that plan.
 
 Triage queues a **plan** run instead of setting the note back to `idea`. It is a
 coding job: the daily cap, a usage-limit pause and one per run apply, and a
