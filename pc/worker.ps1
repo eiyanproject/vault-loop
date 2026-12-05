@@ -721,12 +721,149 @@ try {
 
   # state.pendingMerges: item id -> unix seconds an auto-merge first found its checks
   # still running. $since $null removes the entry.
+  # state.ownerMerges: the pending merges the owner moved to Merge (-Owner): waiting for
+  # their checks never needs the build's auto-merge comment.
+  # state.conflictFixes: item id -> how often the loop updated its PR from the base branch.
   $autoMergeWait = if ($null -ne $cfg.autoMergeWaitSeconds) { [int]$cfg.autoMergeWaitSeconds } else { 7200 }
-  function Set-PendingMerge([string]$itemId, $since) {
+  function Set-PendingMerge([string]$itemId, $since, [switch]$Owner) {
     $s = Get-State
     $pm = @{}; if ($s.pendingMerges) { foreach ($k in $s.pendingMerges.Keys) { $pm[$k] = $s.pendingMerges[$k] } }
-    if ($null -eq $since) { if (-not $pm.ContainsKey($itemId)) { return }; $pm.Remove($itemId) } else { $pm[$itemId] = [long]$since }
-    $s.pendingMerges = $pm; Save-State $s
+    $om = @(@($s.ownerMerges) | Where-Object { $_ })
+    $cf = @{}; if ($s.conflictFixes) { foreach ($k in $s.conflictFixes.Keys) { $cf[$k] = $s.conflictFixes[$k] } }
+    if ($null -eq $since) {
+      if (-not $pm.ContainsKey($itemId) -and $om -notcontains $itemId -and -not $cf.ContainsKey($itemId)) { return }
+      $pm.Remove($itemId); $cf.Remove($itemId); $om = @($om | Where-Object { $_ -ne $itemId })
+    } else { $pm[$itemId] = [long]$since; if ($Owner -and $om -notcontains $itemId) { $om += $itemId } }
+    $s.pendingMerges = $pm; $s.ownerMerges = @($om); $s.conflictFixes = $cf; Save-State $s
+  }
+  function Add-ConflictFix([string]$itemId) {
+    $s = Get-State
+    $cf = @{}; if ($s.conflictFixes) { foreach ($k in $s.conflictFixes.Keys) { $cf[$k] = $s.conflictFixes[$k] } }
+    $cf[$itemId] = 1 + $(if ($cf.ContainsKey($itemId)) { [int]$cf[$itemId] } else { 0 })
+    $s.conflictFixes = $cf; Save-State $s
+  }
+
+  # A PR that conflicts with its base (another PR merged first): merge the base into its
+  # loop/ branch and push it, never forced. Keys split as in a coding run: the fetch and the
+  # push hold the GitHub token; the resolve step holds only the Claude token and runs only
+  # when git can't combine the files itself. Then the push checks the result: nothing left
+  # unmerged, no conflict markers, the base really merged in. Returns @{ How } when the PR
+  # was updated, @{ Same } when it already had its base, or @{ Why } when it needs you.
+  $MaxConflictFixes = 2
+  function Update-PrBranch($item, [string]$key, [string]$prUrl, [string]$repo, [string]$ghToken) {
+    $stamp = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $tag = "update-$($key.ToLower())-$PID-$stamp"
+    $jobDir = Join-Path $jobsDir $tag
+    $sessDir = Join-Path $sessionsDir "$key-update-$stamp"
+    New-Item -ItemType Directory -Force -Path $jobDir, $sessDir | Out-Null
+    $vol = "vault-loop-$tag"
+    & $docker volume create $vol | Out-Null
+    try {
+      $f = Invoke-Agent 'update-fetch' @("${vol}:/work", "${jobDir}:/job") @{ GH_TOKEN = $ghToken; PR = $prUrl; REPO = $repo } @'
+set -e
+info=$(gh pr view "$PR" --json headRefName,baseRefName,isCrossRepository)
+head=$(jq -r .headRefName <<<"$info")
+base=$(jq -r .baseRefName <<<"$info")
+if [ "$(jq -r .isCrossRepository <<<"$info")" = true ]; then echo "the PR comes from a fork: resolve the conflict on GitHub"; exit 11; fi
+case "$head" in loop/*) ;; *) echo "the PR's branch $head is not one of the loop's: resolve the conflict on GitHub"; exit 11 ;; esac
+gh repo clone "$REPO" /work/repo -- --quiet
+cd /work/repo
+git config user.name "vault-loop"
+git config user.email "vault-loop@users.noreply.github.com"
+git checkout -q "$head"
+printf '%s' "$head" > /job/head.txt
+printf '%s' "$base" > /job/base-branch.txt
+git rev-parse HEAD > /job/before.txt
+if git merge --no-edit "origin/$base" > /job/merge.log 2>&1; then echo "merged $base cleanly"; exit 0; fi
+git diff --name-only --diff-filter=U > /job/conflicts.txt
+if [ ! -s /job/conflicts.txt ]; then cat /job/merge.log; exit 1; fi
+exit 10
+'@
+      if ($f.Code -eq 11) { return @{ Why = (("$($f.Out)".Trim() -split "`n")[-1].Trim()) } }
+      if ($f.Code -notin 0, 10) { throw "updating the PR from its base failed (exit $($f.Code)): $("$($f.Out)".Trim())" }
+      $base = (Get-Content -Raw (Join-Path $jobDir 'base-branch.txt')).Trim()
+      $head = (Get-Content -Raw (Join-Path $jobDir 'head.txt')).Trim()
+      $how = "git merged $base into it cleanly"
+      $sid = ''
+      if ($f.Code -eq 10) {
+        $files = @(Get-Content (Join-Path $jobDir 'conflicts.txt') | Where-Object { "$_".Trim() })
+        $claudeToken = Get-Secret 'claude-token' $null
+        if (-not $claudeToken) { throw "no claude-token in $ConfigDir - run worker.ps1 -Install ... -Apply (it asks for it)" }
+        Write-Utf8 (Join-Path $jobDir 'prompt.md') @"
+You are the vault-loop agent, working unattended, resolving a merge conflict. Nobody will answer questions during this run.
+
+# The pull request
+
+$prUrl - $key $($item.name). Repository $repo, cloned at /work/repo (your working directory), on its branch $head.
+
+# What happened
+
+Another change was merged into $base first. The loop merged $base into this branch, and git could not combine these files on its own:
+
+$(($files | ForEach-Object { "- $_" }) -join "`n")
+
+The $base side is work that is already merged. The other side is this pull request's change.
+
+# Rules
+
+1. First read the repository's CLAUDE.md and follow it.
+2. Resolve every conflict so both changes survive: keep what $base has and apply this pull request's change on top of it. Make no other change.
+3. Run the repository's tests that can run here (there is no Docker inside this container).
+4. Then ``git add`` the resolved files and finish the merge with ``git commit --no-edit``. Never push, never switch branches, never rebase, never abort the merge.
+5. Never print, log or commit a secret or the contents of an environment variable.
+6. If a conflict can't be resolved without guessing what someone meant: commit nothing, and write /job/result.md starting with the line "NEEDS YOU:" followed by your question.
+7. Otherwise write /job/result.md: how each file was resolved, and which tests ran.
+"@
+        $c = Invoke-Agent 'update-code' @("${vol}:/work", "${jobDir}:/job", "${sessDir}:/home/node/.claude") @{ CLAUDE_CODE_OAUTH_TOKEN = $claudeToken } @'
+cd /work/repo
+# 30 minutes at most: a conflict fix is small
+timeout 30m claude -p "$(cat /job/prompt.md)" --output-format json --dangerously-skip-permissions > /job/claude.json
+echo $? > /job/claude.exit
+exit 0
+'@
+        if ($c.Code -ne 0) { throw "the resolve step failed to start (exit $($c.Code)): $("$($c.Out)".Trim())" }
+        $cjPath = Join-Path $jobDir 'claude.json'
+        $cj = if (Test-Path $cjPath) { try { Get-Content -Raw $cjPath | ConvertFrom-Json } catch { $null } } else { $null }
+        $sid = if ($cj) { "$($cj.session_id)" } else { '' }
+        if (-not $cj -or $cj.is_error) {
+          $err = if ($cj) { "$($cj.result) $($cj.errors -join ' ')".Trim() } else { 'no result from claude' }
+          return @{ Why = "the PR conflicts with $base in $($files -join ', '), and Claude could not resolve it: $err (session $sid)" }
+        }
+        $resPath = Join-Path $jobDir 'result.md'
+        $result = if (Test-Path $resPath) { (Get-Content -Raw $resPath).Trim() } else { '' }
+        if ($result -match '^NEEDS YOU:') {
+          return @{ Why = "the PR conflicts with $base in $($files -join ', '), and Claude asks: $(($result -replace '^NEEDS YOU:\s*', '')) (session $sid)" }
+        }
+        $how = "Claude resolved the conflicts in $($files -join ', ') (session $sid)"
+      }
+      $p = Invoke-Agent 'update-push' @("${vol}:/work", "${jobDir}:/job") @{ GH_TOKEN = $ghToken } @'
+set -e
+cd /work/repo
+base=$(cat /job/base-branch.txt)
+if [ -n "$(git diff --name-only --diff-filter=U)" ]; then echo "some files are still unmerged"; exit 12; fi
+if git rev-parse -q --verify MERGE_HEAD >/dev/null; then echo "the merge was not committed"; exit 12; fi
+left=""
+if [ -s /job/conflicts.txt ]; then
+  while IFS= read -r f; do
+    if [ -f "$f" ] && grep -qE '^(<<<<<<<|>>>>>>>)( |$)' "$f"; then left="$left $f"; fi
+  done < /job/conflicts.txt
+fi
+if [ -n "$left" ]; then echo "conflict markers are left in:$left"; exit 12; fi
+if ! git merge-base --is-ancestor "origin/$base" HEAD; then echo "$base is not merged into the branch"; exit 12; fi
+if [ "$(git rev-parse HEAD)" = "$(cat /job/before.txt)" ]; then echo "the branch already has $base"; exit 13; fi
+gh auth setup-git
+git push -q origin "HEAD:refs/heads/$(cat /job/head.txt)"
+echo "pushed"
+'@
+      if ($p.Code -eq 13) { return @{ Same = $true } }
+      if ($p.Code -eq 12) { return @{ Why = "the conflict fix was not clean: $(("$($p.Out)".Trim() -split "`n")[-1].Trim())$(if ($sid) { " (session $sid)" })" } }
+      if ($p.Code -ne 0) { throw "pushing the updated PR branch failed (exit $($p.Code)): $("$($p.Out)".Trim())" }
+      return @{ How = $how }
+    } finally {
+      foreach ($fn in 'result.md', 'claude.json', 'prompt.md', 'conflicts.txt', 'merge.log') { $q = Join-Path $jobDir $fn; if (Test-Path $q) { Copy-Item $q $sessDir -Force } }
+      & $docker volume rm -f $vol 2>&1 | Out-Null
+      Remove-Item -Recurse -Force $jobDir -ErrorAction SilentlyContinue
+    }
   }
 
   # An item moved to Merge: squash-merge its linked PR, delete the loop/ branch,
@@ -745,6 +882,8 @@ try {
     $script:mergeTried["$($item.id)"] = $true   # the dispatcher retries pending merges not tried this run
     $pending = (Get-State).pendingMerges
     $since = if ($pending -and $pending.ContainsKey("$($item.id)")) { [long]$pending["$($item.id)"] } else { $null }
+    # The owner's own move to Merge, or a pending merge that started as one.
+    $byOwner = ((-not $Auto) -and $null -eq $since) -or (@((Get-State).ownerMerges) -contains "$($item.id)")
     # Plane's webhook for the worker's own move to Merge queues a plane-merge job too:
     # while the item is pending, that job is an auto-merge as well.
     if ($null -ne $since) { $Auto = $true }
@@ -765,7 +904,7 @@ try {
     try {
       # An auto-merge re-reads the Build plan's comments: the owner may have turned it off
       # since the item went to Merge.
-      if ($Auto) {
+      if ($Auto -and -not $byOwner) {
         $b = Get-Build $proj
         if (-not $b -or -not $b.AutoMerge) {
           Set-PendingMerge "$($item.id)" $null
@@ -789,7 +928,8 @@ try {
       $ghToken = Get-Secret 'github-token' 'gh auth token'
       if (-not $ghToken) { throw "no GitHub token: put one in $ConfigDir\github-token or sign in with gh" }
 
-      # Exit 5 conflicts, 6 checks failing, 7 closed unmerged, 8 checks still running.
+      # Exit 5 conflicts, 6 checks failing, 7 closed unmerged, 8 checks still running,
+      # 9 GitHub has not worked out yet whether the PR can merge (right after another merge).
       # AUTO (an auto-merge): no check registered yet while the repo has workflows counts as
       # still running, so a PR is not merged before CI has started. A repo without
       # workflows (or the owner's own Merge) merges as before.
@@ -802,7 +942,13 @@ state=$(jq -r .state <<<"$info")
 branch=$(jq -r .headRefName <<<"$info")
 if [ "$state" = CLOSED ]; then echo "the PR was closed without merging"; exit 7; fi
 if [ "$state" = OPEN ]; then
+  tries=0
+  while [ "$(jq -r .mergeable <<<"$info")" = UNKNOWN ] && [ "$tries" -lt 6 ]; do
+    sleep 5; tries=$((tries + 1))
+    info=$(gh pr view "$PR" --json state,mergeable,headRefName,statusCheckRollup)
+  done
   if [ "$(jq -r .mergeable <<<"$info")" = CONFLICTING ]; then echo "the PR has conflicts with its base branch"; exit 5; fi
+  if [ "$(jq -r .mergeable <<<"$info")" = UNKNOWN ]; then echo "GitHub has not worked out yet whether the PR can merge"; exit 9; fi
   bad=$(jq '[.statusCheckRollup[]? | (.conclusion // .state // "") | select(test("FAILURE|ERROR|CANCELLED|TIMED_OUT|ACTION_REQUIRED|STARTUP_FAILURE"))] | length' <<<"$info")
   if [ "$bad" -gt 0 ]; then echo "$bad check(s) failed on the PR"; exit 6; fi
   running=$(jq '[.statusCheckRollup[]? | select((.status // "COMPLETED") != "COMPLETED" or (.state // "") == "PENDING" or (.state // "") == "EXPECTED")] | length' <<<"$info")
@@ -813,7 +959,11 @@ if [ "$state" = OPEN ]; then
     case "$workflows" in ''|*[!0-9]*) workflows=1 ;; esac
     if [ "$workflows" -gt 0 ]; then echo "no checks have registered yet: waiting for CI"; exit 8; fi
   fi
-  gh pr merge "$PR" --squash
+  if ! out=$(gh pr merge "$PR" --squash 2>&1); then
+    echo "$out"
+    case "$out" in *"cannot be cleanly created"*|*"merge conflict"*) echo "the PR has conflicts with its base branch"; exit 5 ;; esac
+    exit 1
+  fi
   echo "merged"
 else
   echo "already merged"
@@ -823,15 +973,31 @@ case "$branch" in
 esac
 '@
       $out = "$($m.Out)".Trim()
-      if ($m.Code -eq 8 -and $Auto) {
+      if (($m.Code -eq 8 -and $Auto) -or $m.Code -eq 9) {
         $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         $first = if ($null -ne $since) { $since } else { $now }
         if ($now - $first -ge $autoMergeWait) {
           $for = if ($autoMergeWait % 3600 -eq 0) { "$($autoMergeWait / 3600) hours" } else { "$autoMergeWait seconds" }
           return & $needsYou "checks still running after $for" 'done'
         }
-        Set-PendingMerge "$($item.id)" $first
-        return @{ status = 'done'; detail = "${key}: checks still running; the merge is retried later" }
+        Set-PendingMerge "$($item.id)" $first -Owner:$byOwner
+        $what = if ($m.Code -eq 9) { 'GitHub is still working out whether it can merge' } else { 'checks still running' }
+        return @{ status = 'done'; detail = "${key}: $what; the merge is retried later" }
+      }
+      # Conflicts: bring the PR up to date with its base and retry once its checks have run.
+      if ($m.Code -eq 5) {
+        $fixes = [int]$(if ((Get-State).conflictFixes) { (Get-State).conflictFixes["$($item.id)"] } else { 0 })
+        if ($fixes -ge $MaxConflictFixes) { return & $needsYou "the PR still conflicts with its base after $fixes update(s) by the loop: resolve it on GitHub" 'done' }
+        $u = Update-PrBranch $item $key $prUrl $prRepo $ghToken
+        if ($u.Why) { return & $needsYou $u.Why 'done' }
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        Set-PendingMerge "$($item.id)" $now -Owner:$byOwner
+        Add-ConflictFix "$($item.id)"
+        if ($u.Same) { return @{ status = 'done'; detail = "${key}: GitHub reported a conflict, but the branch already has its base; the merge is retried later" } }
+        Add-ItemComment $proj $item "vault-loop: the PR conflicted with its base branch (another change merged first). $($u.How), and the branch is pushed. The merge is retried once its checks have run."
+        Update-TicketNote $item @{} "updated the PR for ${key} from its base: $($u.How); merging when its checks pass" $null
+        return @{ status = 'done'; detail = "${key}: PR updated from its base ($($u.How)); the merge is retried later"
+                  alert = @{ title = "PR updated: $key"; msg = "Conflict fixed: $($u.How). Merging when checks pass."; priority = 'low'; tags = 'arrows_counterclockwise'; click = $prUrl } }
       }
       if ($m.Code -in 5, 6, 7, 8) { return & $needsYou (($out -split "`n")[-1].Trim()) 'done' }
       if ($m.Code -ne 0) { throw "merge failed (exit $($m.Code)): $out" }

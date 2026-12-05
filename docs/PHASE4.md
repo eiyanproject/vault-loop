@@ -44,7 +44,10 @@ Review the PR (the item's **Pull request** link opens it), then move the item
 to **Merge**. n8n queues a `plane-merge` job, and the worker runs one short
 **merge** container (GitHub token only, no Claude) that:
 
-1. checks the PR: still open, no conflicts, no failed or still-running checks
+1. checks the PR: still open, no conflicts, no failed or still-running checks.
+   Right after another merge GitHub may not know yet whether the PR can merge
+   (`UNKNOWN`): it asks again for up to 30 seconds, then the merge waits and is
+   retried (exit 9)
 2. squash-merges it (one commit on the base branch, titled `<item> <name> (#n)`)
 3. deletes its `loop/` branch (only branches starting with `loop/`)
 
@@ -56,7 +59,8 @@ the daily cap or a usage-limit pause.
 | Outcome | Plane item | Job |
 |---|---|---|
 | Merged (or you had already merged it on GitHub) | **Done**, note done | done |
-| Conflicts, failed or running checks, PR closed | **Needs you**, reason as a comment | done |
+| Conflicts (another PR merged first) | PR updated from its base (below), stays in **Merge**, merged once its checks have run | done |
+| Failed or running checks, PR closed | **Needs you**, reason as a comment | done |
 | Auto-merge of a build item, checks still running | stays in **Merge**, retried later (`docs/PHASE5.md`) | done |
 | No PR linked, and the PC's checkout has unpushed commits | pushed to GitHub (below), **Done**, note done | done |
 | No PR and nothing to push, several PRs, or one outside the system's repo | **Needs you**, nothing merged | done |
@@ -64,10 +68,37 @@ the daily cap or a usage-limit pause.
 | Item not in Merge any more | unchanged | done, skipped |
 
 The merge container's exit codes: 0 merged (or already merged), 5 conflicts,
-6 a check failed, 7 the PR was closed without merging, 8 checks still running.
+6 a check failed, 7 the PR was closed without merging, 8 checks still running,
+9 GitHub has not worked out yet whether the PR can merge. A merge that GitHub
+refuses because "the merge commit cannot be cleanly created" counts as 5.
 From **Needs you**, fix the cause and move the item to **Merge** again. Merging
 on GitHub yourself still works: move the item to Done afterwards, or to Merge,
 which notices it is merged and only tidies up.
+
+**Conflicts: the loop updates the PR.** Two tickets coded side by side off the
+same base often touch the same file (`HANDOVER.md` almost always), so the second
+PR conflicts once the first is merged. The loop brings it up to date itself, in
+three containers with the keys split as in a coding run:
+
+1. **update-fetch** (GitHub token only): clones the repo, checks out the PR's
+   `loop/` branch and merges the base branch into it. If git combines the files
+   on its own, that is the whole fix, and Claude is not used.
+2. **update-code** (Claude token only, only when git can't): Claude resolves the
+   conflicted files so both changes survive, makes no other change, runs the
+   tests it can, and commits the merge. If it can't resolve without guessing, it
+   commits nothing and asks a question (`NEEDS YOU:`).
+3. **update-push** (GitHub token only): refuses unless nothing is left unmerged,
+   no conflict markers are left, and the base really is merged in; then pushes
+   the branch, a normal push, never forced.
+
+The item stays in **Merge**, a comment says what was done (which files, the
+Claude session), the phone gets **PR updated: `<item>`**, and the merge is
+retried after the new push's checks have run (as an auto-merge waits, at most
+`autoMergeWaitSeconds`). A merge you moved to Merge stays yours while it waits:
+it never needs the build's `auto-merge` comment. **Needs you** only when: the
+PR is not on a `loop/` branch of the same repo, Claude asks a question or the
+fix is not clean (nothing is pushed then), or the conflict is back after 2
+updates. A conflict fix is not counted in the daily cap.
 
 **Merge with no PR pushes what is on the PC.** A ticket's work may be commits
 made on this PC and never pushed (by you, or an earlier session); a coding run
@@ -158,6 +189,7 @@ ntfy token that may publish to that topic, asked for at a hidden prompt):
 | A PR was opened | PR ready: `<item>` (opens the PR) | default |
 | A PR was merged from Plane | Merged: `<item>` (opens the PR) | default |
 | Merge with no PR pushed the PC's local commits | Pushed: `<item>` (opens the item) | default |
+| A conflicting PR was updated from its base | PR updated: `<item>` (opens the PR) | low |
 | A merge was refused or failed | Needs you: `<item>` (opens the item) | high |
 | An item went to Needs you (question, no change, several repos) | Needs you: `<item>` (opens the item) | high |
 | A ready note has no or an unknown system | Needs you: `<note>` | high |

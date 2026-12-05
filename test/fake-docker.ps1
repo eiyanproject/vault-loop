@@ -10,6 +10,9 @@
 #   $env:FAKE_REPO             what the "create-repo" step does: new | exists-ours | exists-other (exit 4); creations go to repos.log
 #   $env:FAKE_PROPOSED         the "code" step copies this file to /job/proposed.json
 #   $env:FAKE_PR_URL           the URL the "publish" step reports (default https://github.com/o/alpha/pull/7)
+#   $env:FAKE_UPDATE           what "update-fetch" finds merging the base into a PR branch: clean (default) | conflict | fork | same
+#   $env:FAKE_RESOLVE          what "update-code" (Claude resolving the conflict) does: ok (default) | needsyou | error
+#   $env:FAKE_UPDATE_PUSH      what "update-push" finds: ok (default, pushes; logged in updates.log) | markers
 #   $env:FAKE_PLAN             the "plan" step copies this roadmap file to /job/roadmap.json
 #                              (and keeps /job/prompt.md and /job/idea.md in last-plan\)
 #   $env:FAKE_PLANDAY          the "plan-day" step copies this file to /job/plan.json (nothing when unset: a failed run)
@@ -108,7 +111,7 @@ switch ($step) {
     exit 0
   }
   'merge' {
-    # $env:FAKE_MERGE: ok (default) | already | conflict | checks | running | closed | crash
+    # $env:FAKE_MERGE: ok (default) | already | conflict | unknown | checks | running | closed | crash
     #   | nochecks (no check registered yet, the repo has workflows: exit 8 when $env:AUTO is set, else merged)
     # The script is kept in last-merge.sh, so tests can check what it would run.
     $sc = if ($env:FAKE_MERGE) { $env:FAKE_MERGE } else { 'ok' }
@@ -118,6 +121,7 @@ switch ($step) {
       'ok'       { Write-Output 'merged'; Write-Output 'deleted branch loop/alp-1-x'; exit 0 }
       'already'  { Write-Output 'already merged'; Write-Output 'branch loop/alp-1-x was already gone'; exit 0 }
       'conflict' { Write-Output 'the PR has conflicts with its base branch'; exit 5 }
+      'unknown'  { Write-Output 'GitHub has not worked out yet whether the PR can merge'; exit 9 }
       'checks'   { Write-Output '1 check(s) failed on the PR'; exit 6 }
       'running'  { Write-Output '1 check(s) still running: move it to Merge again when they finish'; exit 8 }
       'nochecks' { if ($env:AUTO) { Write-Output 'no checks have registered yet: waiting for CI'; exit 8 }
@@ -125,6 +129,31 @@ switch ($step) {
       'closed'   { Write-Output 'the PR was closed without merging'; exit 7 }
       default    { Write-Output "HTTP 502: bad gateway`nsecond line of the error`n  third line"; exit 1 }
     }
+  }
+  'update-fetch' {
+    $sc = if ($env:FAKE_UPDATE) { $env:FAKE_UPDATE } else { 'clean' }
+    if ($sc -eq 'fork') { Write-Output "the PR's branch feature/x is not one of the loop's: resolve the conflict on GitHub"; exit 11 }
+    Put '/job/head.txt' 'loop/alp-1-x'; Put '/job/base-branch.txt' 'main'; Put '/job/before.txt' 'b0'
+    if ($sc -eq 'same') { Put '/work/update' 'same'; exit 0 }
+    if ($sc -eq 'conflict') { Put '/job/conflicts.txt' "HANDOVER.md`n"; Put '/work/update' 'conflict'; exit 10 }
+    Put '/work/update' 'clean'; Write-Output 'merged main cleanly'; exit 0
+  }
+  'update-code' {
+    [System.IO.File]::WriteAllText((Join-Path $root 'last-update-prompt.md'), [System.IO.File]::ReadAllText((HostPath '/job/prompt.md')))
+    switch ($(if ($env:FAKE_RESOLVE) { $env:FAKE_RESOLVE } else { 'ok' })) {
+      'ok'       { Put '/job/result.md' 'Kept both HANDOVER.md entries. Tests: none could run.'
+                   Put '/job/claude.json' (@{ type = 'result'; is_error = $false; result = 'resolved'; session_id = 'sess-resolve' } | ConvertTo-Json) }
+      'needsyou' { Put '/job/result.md' 'NEEDS YOU: Both PRs rewrote the same paragraph differently; which wins?'
+                   Put '/job/claude.json' (@{ type = 'result'; is_error = $false; result = 'asked'; session_id = 'sess-resolve' } | ConvertTo-Json) }
+      'error'    { Put '/job/claude.json' (@{ type = 'result'; is_error = $true; result = 'boom'; session_id = 'sess-resolve' } | ConvertTo-Json) }
+    }
+    exit 0
+  }
+  'update-push' {
+    if ($env:FAKE_UPDATE_PUSH -eq 'markers') { Write-Output 'conflict markers are left in: HANDOVER.md'; exit 12 }
+    if ((Get-Content -Raw (HostPath '/work/update')).Trim() -eq 'same') { Write-Output 'the branch already has main'; exit 13 }
+    Add-Content (Join-Path $root 'updates.log') ((Get-Content -Raw (HostPath '/job/head.txt')).Trim())
+    Write-Output 'pushed'; exit 0
   }
   'plan' {
     $keep = Join-Path $root 'last-plan'

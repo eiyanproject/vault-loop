@@ -139,8 +139,9 @@ summary and every answered decision. Anything else it thinks is needed goes in
 on later runs for at most `autoMergeWaitSeconds` (7200). So do no checks at all
 while the repo has GitHub Actions workflows: CI may not have registered its
 checks yet (a repo with no workflows merges at once). Failed checks,
-conflicts, a closed PR or the wait running out go to **Needs you**, which stops
-the build. Your own moves to Merge are unchanged: running checks go to Needs you.
+a closed PR or the wait running out go to **Needs you**, which stops the build;
+conflicts are fixed by updating the PR from its base (`docs/PHASE4.md`).
+The build's item stays in Merge meanwhile. Your own moves to Merge are unchanged: running checks go to Needs you.
 
 An item you move to **Cancelled** (Plane's own state, or any state in the
 Cancelled group) is skipped by the chain and counts as done for the end of the
@@ -292,7 +293,9 @@ by the install):
 | Key | Meaning |
 |---|---|
 | `stopped` | ids of items in Needs you that the loop must not start |
-| `pendingMerges` | item id → when an auto-merge first found checks running |
+| `pendingMerges` | item id → when an auto-merge first found checks running (or the loop updated a conflicting PR) |
+| `ownerMerges` | ids of pending merges you moved to Merge yourself: they never need the `auto-merge` comment |
+| `conflictFixes` | item id → how often the loop updated its PR from the base (Needs you after 2) |
 | `lastPlanDay` / `lastPlanFailDay` | the day the planner last succeeded / failed |
 | `lastDispatch` / `lastDispatchAt` | the item the dispatcher started last, and when (unix seconds) |
 | `lastDispatchAlerted` | the last started item a "Planner waiting" alert was sent for |
@@ -308,10 +311,11 @@ The merge container's exit codes (also in `docs/PHASE4.md`):
 | Code | Meaning | Result |
 |---|---|---|
 | 0 | merged, or already merged | Done |
-| 5 | conflicts with the base branch | Needs you |
+| 5 | conflicts with the base branch | the PR is updated from its base and the merge retried (`docs/PHASE4.md`) |
 | 6 | a check failed | Needs you |
 | 7 | the PR was closed without merging | Needs you |
-| 8 | checks still running (for an auto-merge also: no check registered yet while the repo has workflows) | Needs you; for an auto-merge, stays in Merge and is retried |
+| 8 | checks still running (for an auto-merge also: no check registered yet while the repo has workflows) | Needs you; for an auto-merge or after a conflict update, stays in Merge and is retried |
+| 9 | GitHub has not worked out yet whether the PR can merge | stays in Merge and is retried |
 
 ## Alerts
 

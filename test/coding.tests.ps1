@@ -294,10 +294,65 @@ try {
   Check "merge: already merged on GitHub -> Done" ((StateOf 'ALP' $iE.sequence_id) -eq 'Done' -and @(Jobs | Where-Object ref -eq $iE.id)[0].detail -match 'already merged')
   Check "merge: an error note ends as fixed" ((Note 'Errors/Broken.md') -match '(?m)^status: fixed$')
 
+  # --- conflicts: the loop brings the PR up to date with its base, then merges it ---------
+  function Updates { @(Get-Content (Join-Path $dockerRoot 'updates.log') -ErrorAction SilentlyContinue) }
+  function StateJ { Get-Content -Raw (Join-Path $cfgDir 'state.json') | ConvertFrom-Json -AsHashtable }
+  function Comments($it) { (@((Item 'ALP' $it.sequence_id).comments) | ForEach-Object { [System.Net.WebUtility]::HtmlDecode($_.comment_html) }) -join ' | ' }
+  $ms = [System.IO.File]::ReadAllText((Join-Path $dockerRoot 'last-merge.sh'))
+  Check "merge script: waits out GitHub's UNKNOWN, and its 'cannot be cleanly created' is a conflict" ($ms -match 'UNKNOWN' -and $ms -match 'exit 9' -and $ms -match 'cannot be cleanly created')
+
   $iC = MergeItem 'Conflicted' 'https://github.com/o/alpha/pull/10' $null
   $out = RunMerge 'conflict'
-  Check "merge conflict: Needs you, reason as a comment" ((StateOf 'ALP' $iC.sequence_id) -eq 'Needs you' -and @((Item 'ALP' $iC.sequence_id).comments | Where-Object comment_html -match 'conflicts').Count -eq 1)
-  Check "alert: needs you for the conflict" (@(Captures | Where-Object { [uri]::UnescapeDataString($_.query) -match "title=Needs you: ALP-$($iC.sequence_id)" }).Count -eq 1)
+  Check "conflict, git merges the base cleanly: branch pushed, no Claude, stays in Merge as the owner's pending merge" (
+    (StateOf 'ALP' $iC.sequence_id) -eq 'Merge' -and @(Updates)[-1] -eq 'loop/alp-1-x' -and -not @(Calls | Where-Object step -eq 'update-code').Count -and
+    (StateJ).pendingMerges.ContainsKey($iC.id) -and @((StateJ).ownerMerges) -contains $iC.id -and (Comments $iC) -match 'git merged main into it cleanly')
+  Check "alert: PR updated, not Needs you" (@(Captures | Where-Object { [uri]::UnescapeDataString($_.query) -match "title=PR updated: ALP-$($iC.sequence_id)" }).Count -eq 1 -and
+    -not @(Captures | Where-Object { [uri]::UnescapeDataString($_.query) -match "title=Needs you: ALP-$($iC.sequence_id)" }).Count)
+  $out = RunMerge 'ok'
+  Check "conflict: the retry merges it with no auto-merge comment (you moved it to Merge), state cleared" (
+    (StateOf 'ALP' $iC.sequence_id) -eq 'Done' -and -not (StateJ).pendingMerges.ContainsKey($iC.id) -and @((StateJ).ownerMerges) -notcontains $iC.id)
+
+  $iR = MergeItem 'Needs a resolve' 'https://github.com/o/alpha/pull/12' $null
+  $env:FAKE_UPDATE = 'conflict'
+  $out = RunMerge 'conflict'
+  $uc = @(Calls | Where-Object step -eq 'update-code')[-1]; $uf = @(Calls | Where-Object step -eq 'update-fetch')[-1]; $up = @(Calls | Where-Object step -eq 'update-push')[-1]
+  $upr = [System.IO.File]::ReadAllText((Join-Path $dockerRoot 'last-update-prompt.md'))
+  Check "conflict git can't merge: Claude resolves it, pushed, the comment names the files and the session" (
+    (StateOf 'ALP' $iR.sequence_id) -eq 'Merge' -and (Comments $iR) -match 'Claude resolved the conflicts in HANDOVER.md \(session sess-resolve\)' -and
+    $upr -match '- HANDOVER.md' -and $upr -match 'NEEDS YOU:' -and $upr -match 'Never push' -and $upr -match 'pull/12')
+  Check "keys: the resolve step holds Claude only; the fetch and the push hold GitHub only" (
+    $uc.env -contains 'CLAUDE_CODE_OAUTH_TOKEN' -and $uc.env -notcontains 'GH_TOKEN' -and $uf.env -contains 'GH_TOKEN' -and $uf.env -notcontains 'CLAUDE_CODE_OAUTH_TOKEN' -and
+    $up.env -contains 'GH_TOKEN' -and $up.env -notcontains 'CLAUDE_CODE_OAUTH_TOKEN' -and -not ($uc.secretOnCmd -or $uf.secretOnCmd -or $up.secretOnCmd))
+  $out = RunMerge 'conflict'
+  $out = RunMerge 'conflict'
+  Check "a conflict that keeps coming back: Needs you after 2 updates" ((StateOf 'ALP' $iR.sequence_id) -eq 'Needs you' -and
+    (Comments $iR) -match 'still conflicts with its base after 2 update' -and -not (StateJ).pendingMerges.ContainsKey($iR.id))
+
+  $pushes = @(Updates).Count
+  $iQ = MergeItem 'Unclear conflict' 'https://github.com/o/alpha/pull/13' $null
+  $env:FAKE_RESOLVE = 'needsyou'
+  $out = RunMerge 'conflict'
+  Remove-Item Env:\FAKE_RESOLVE
+  Check "conflict Claude can't resolve without guessing: Needs you with its question, nothing pushed" ((StateOf 'ALP' $iQ.sequence_id) -eq 'Needs you' -and
+    (Comments $iQ) -match 'which wins\?' -and @(Updates).Count -eq $pushes)
+  $iM = MergeItem 'Markers left' 'https://github.com/o/alpha/pull/14' $null
+  $env:FAKE_UPDATE_PUSH = 'markers'
+  $out = RunMerge 'conflict'
+  Remove-Item Env:\FAKE_UPDATE_PUSH
+  Check "a conflict fix with markers left: Needs you, nothing pushed" ((StateOf 'ALP' $iM.sequence_id) -eq 'Needs you' -and
+    (Comments $iM) -match 'not clean: conflict markers are left in: HANDOVER.md' -and @(Updates).Count -eq $pushes)
+  $iF = MergeItem 'Not our branch' 'https://github.com/o/alpha/pull/15' $null
+  $env:FAKE_UPDATE = 'fork'
+  $out = RunMerge 'conflict'
+  Check "a conflict on a branch that isn't the loop's: Needs you, nothing pushed, no Claude" ((StateOf 'ALP' $iF.sequence_id) -eq 'Needs you' -and
+    (Comments $iF) -match 'not one of the loop' -and @(Updates).Count -eq $pushes)
+  Remove-Item Env:\FAKE_UPDATE
+
+  $iU = MergeItem 'Just merged next door' 'https://github.com/o/alpha/pull/16' $null
+  $out = RunMerge 'unknown'
+  Check "GitHub still working out mergeability: waits in Merge, not Needs you" ((StateOf 'ALP' $iU.sequence_id) -eq 'Merge' -and (StateJ).pendingMerges.ContainsKey($iU.id))
+  $out = RunMerge 'ok'
+  Check "...and the retry merges it" ((StateOf 'ALP' $iU.sequence_id) -eq 'Done')
 
   $iK = MergeItem 'Red checks' 'https://github.com/o/alpha/pull/11' $null
   $out = RunMerge 'checks'
