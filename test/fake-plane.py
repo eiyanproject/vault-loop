@@ -37,7 +37,7 @@ WRITES = {"n": 0}
 DENY = {"create": False}
 # POST /_fail_module_issues {"on": true}: adding items to a module answers 500, so a
 # plan fails part-way, after its project was made.
-FAIL = {"module_issues": False}
+FAIL = {"module_issues": False, "modules": False}
 # POST /_fail_get {"match": "<substring>", "times": n}: the next n GETs whose path contains
 # the substring answer 500 (a Plane hiccup on one read).
 FAIL_GET = {"match": None, "times": 0}
@@ -106,6 +106,9 @@ class H(BaseHTTPRequestHandler):
         if path == "/_deny_project_create" and method == "POST":
             DENY["create"] = bool(self.body().get("on"))
             return self.send(200, DENY)
+        if path == "/_fail_modules" and method == "POST":
+            FAIL["modules"] = bool(self.body().get("on"))
+            return self.send(200, FAIL)
         if path == "/_fail_module_issues" and method == "POST":
             FAIL["module_issues"] = bool(self.body().get("on"))
             return self.send(200, FAIL)
@@ -194,6 +197,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, page([pub(m) for m in proj["modules"]]))
             if len(rest) == 2 and method == "POST":
                 b = self.body()
+                if FAIL["modules"]:
+                    return self.send(500, {"error": "Internal Server Error"})
                 if not proj.get("module_view", True):
                     return self.send(400, {"non_field_errors": ["Modules are not enabled for this project"]})
                 if not b.get("name"):

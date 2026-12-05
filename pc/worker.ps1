@@ -377,7 +377,10 @@ try {
     # holds no Build plan. The roadmap goes into that project.
     if ($type -eq 'idea' -and $systems.Count -eq 1 -and $known.Count -eq 1 -and -not $known[0].Repos.Count -and $status -eq 'ready') {
       $pp = Get-Project $known[0].Identifier
-      if ($pp -and -not (Test-BuildProject $pp)) { return Invoke-PlanBuild $ref $note $full $known[0] }
+      # A saved plan (builds\<system>.json, deleted once the build is made) means an earlier try
+      # stopped part-way, maybe after the Build plan item: continue it, not a plain ticket.
+      $unfinished = Test-Path -LiteralPath (Join-Path $ConfigDir "builds\$($systems[0]).json")
+      if ($pp -and ($unfinished -or -not (Test-BuildProject $pp))) { return Invoke-PlanBuild $ref $note $full $known[0] }
     }
     if (-not $systems.Count -or $unknown.Count) {
       $why = if (-not $systems.Count) { 'needs you: systems: is empty - which system is this for?' } else { "needs you: not in the registry: $($unknown -join ', ')" }

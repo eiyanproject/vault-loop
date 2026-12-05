@@ -316,9 +316,20 @@ kept
     -ContentType 'application/json' -Body '{"module_view": false}' | Out-Null
   $rPl = Roadmap; $rPl.identifier = 'XYZ'
   Write-Note 'Wishlist/Planned.md' ($idea -replace 'systems: \[news\]', 'systems: [planned]')
+  # First try stops after the Build plan item (Plane refuses the Modules): set ready again, it continues.
+  Invoke-RestMethod -Method Post "$($plane.Url)/_fail_modules" -ContentType 'application/json' -Body '{"on": true}' | Out-Null
   Triage 'Wishlist/Planned.md'
   Remove-Item (Join-Path $cfgDir 'state.json') -ErrorAction SilentlyContinue
   $out = Run (Fixture 'planned' $rPl)
+  Invoke-RestMethod -Method Post "$($plane.Url)/_fail_modules" -ContentType 'application/json' -Body '{"on": false}' | Out-Null
+  $planCalls = @(Calls | Where-Object step -eq 'plan').Count
+  Check "plan: a planned system's plan stopped part-way -> needs you, Build plan kept" (
+    (Note 'Wishlist/Planned.md') -match '(?m)^status: open$' -and @((Proj 'PLN').issues | Where-Object name -match '^Build plan').Count -eq 1)
+  Write-Note 'Wishlist/Planned.md' ((Note 'Wishlist/Planned.md') -replace '(?m)^status: open$', 'status: ready')
+  Triage 'Wishlist/Planned.md'
+  $out = Run (Fixture 'planned' $rPl)
+  Check "plan: setting it ready again continues the same plan (no new Claude run), not a plain ticket" (
+    @(Calls | Where-Object step -eq 'plan').Count -eq $planCalls -and @((Proj 'PLN').issues | Where-Object external_id -eq 'Wishlist/Planned.md#planned').Count -eq 1 -and $out -match 'continued after the earlier stop')
   $pl = Proj 'PLN'
   $n = Note 'Wishlist/Planned.md'
   $regTxt = [System.IO.File]::ReadAllText((Join-Path $vault 'Systems.md'))
