@@ -231,6 +231,10 @@ and nothing is lost; triage keeps running.
   gate, an item no longer Approved. A job that needs Claude goes back to the queue
   and is skipped until the cap resets (or the pause ends), listed in
   `state.json` `waiting`, so the jobs behind it are reached.
+- Looking up a job's item: Plane's item URL needs its project, so `state.json`
+  `itemProjects` remembers which project each item was found in and asks that
+  one first. Only an item never seen before (or moved) is tried against every
+  project, which keeps put-backs under Plane's 60 requests a minute.
 - *Start one item now:* Run now → **Start a Plane item**, with its key
   (`HOME-1`). The item must already be **Approved**. Its job goes ahead of every
   other job and runs past the daily cap and one-per-run (it still counts as a

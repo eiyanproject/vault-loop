@@ -719,14 +719,28 @@ try {
       if (-not $p) { return $null }
       $hit = @(Get-All "/projects/$($p.id)/issues/") | Where-Object { [int]$_.sequence_id -eq $seq } | Select-Object -First 1
       if (-not $hit) { return $null }
-      $itemId = "$($hit.id)"
+      $itemId = "$($hit.id)"; $keyProj = "$($p.id)"
     }
-    foreach ($p in @(if (-not $script:projects) { $script:projects = @(Get-All '/projects/') }; $script:projects)) {
+    # Plane's item URL needs the project. state.itemProjects (item id -> project id)
+    # remembers where an item was found, so a later lookup asks that project first
+    # instead of every project (each miss is a request against the 60/min limit).
+    $projects = @(if (-not $script:projects) { $script:projects = @(Get-All '/projects/') }; $script:projects)
+    $st = Get-State
+    $known = if ($keyProj) { $keyProj } elseif ($st.itemProjects) { "$($st.itemProjects[$itemId])" } else { '' }
+    $order = @($projects | Where-Object { "$($_.id)" -eq $known }) + @($projects | Where-Object { "$($_.id)" -ne $known })
+    foreach ($p in $order) {
       $r = Invoke-Plane GET "/projects/$($p.id)/issues/$itemId/" -Allow 404
       if ($r -and -not ($r.PSObject.Properties.Name -contains 'HttpAllowed')) {
+        if ($known -ne "$($p.id)") {
+          $st = Get-State
+          $ip = @{}; if ($st.itemProjects) { foreach ($k in $st.itemProjects.Keys) { $ip[$k] = $st.itemProjects[$k] } }
+          $ip[$itemId] = "$($p.id)"; $st.itemProjects = $ip; Save-State $st
+        }
+        if (-not $script:projStates) { $script:projStates = @{} }
+        if (-not $script:projStates.ContainsKey("$($p.id)")) { $script:projStates["$($p.id)"] = @(Get-All "/projects/$($p.id)/states/") }
         $key = "$($p.identifier)-$($r.sequence_id)"
         return @{ proj = $p; item = $r; key = $key; url = "$($cfg.planeWebUrl)/$($cfg.workspace)/browse/$key/"
-                  state = (@(Get-All "/projects/$($p.id)/states/") | Where-Object { $_.id -eq $r.state } | Select-Object -First 1).name }
+                  state = (@($script:projStates["$($p.id)"]) | Where-Object { $_.id -eq $r.state } | Select-Object -First 1).name }
       }
     }
     return $null

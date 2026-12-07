@@ -243,6 +243,7 @@ try {
   Check "cap: the run says why" ($out -match 'daily cap reached')
   $j9id = [long]@(Jobs | Where-Object ref -eq $i9.id)[0].id
   Check "cap: the waiting job is remembered until midnight" (@((Get-Content -Raw (Join-Path $cfgDir 'state.json') | ConvertFrom-Json).waiting.ids) -contains $j9id)
+  Check "lookup: the item's project is remembered" ((Get-Content -Raw (Join-Path $cfgDir 'state.json') | ConvertFrom-Json -AsHashtable).itemProjects["$($i9.id)"] -eq (Proj 'ALP').id)
   # A Plane job behind the waiting one that needs no Claude (here: an item that is gone) still runs.
   Enqueue 'no-such-item'
   $out = Run 'ok'
