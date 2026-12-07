@@ -308,7 +308,9 @@ function New-BuildInPlane([string]$ref, $note, [string]$full, [string]$system, [
 
     # The Build plan first, so it is <IDENT>-1; its full description once the rest exists.
     $at = 'adding the Build plan'
-    $bp = & $item 'vault-loop' "$ref#$system" "Build plan: $($rm.name)" "<p>$(& $h $rm.summary)</p>" 'Proposed' @('build-plan') 'medium'
+    # The idea note's priority: (urgent/core/should/nice), else Medium. The chain's items take it.
+    $bpPrio = if ($note -and $note.Fm -and $Priority["$($note.Fm['priority'])"]) { $Priority["$($note.Fm['priority'])"] } else { 'medium' }
+    $bp = & $item 'vault-loop' "$ref#$system" "Build plan: $($rm.name)" "<p>$(& $h $rm.summary)</p>" 'Proposed' @('build-plan') $bpPrio
     $bpKey = "$ident-$($bp.sequence_id)"
 
     # The Modules, empty: the roadmap's items go into the note's "## Tickets" list, and each

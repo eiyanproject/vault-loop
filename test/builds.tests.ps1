@@ -322,7 +322,7 @@ kept
   Invoke-RestMethod -Method Patch "$($plane.Url)/api/v1/workspaces/ws/projects/$((Proj 'PLN').id)/" -Headers @{ 'X-Api-Key' = $planeToken } `
     -ContentType 'application/json' -Body '{"module_view": false}' | Out-Null
   $rPl = Roadmap; $rPl.identifier = 'XYZ'
-  Write-Note 'Wishlist/Planned.md' ($idea -replace 'systems: \[news\]', 'systems: [planned]')
+  Write-Note 'Wishlist/Planned.md' ($idea -replace 'systems: \[news\]', "systems: [planned]`npriority: core")
   # First try stops after the Build plan item (Plane refuses the Modules): set ready again, it continues.
   Invoke-RestMethod -Method Post "$($plane.Url)/_fail_modules" -ContentType 'application/json' -Body '{"on": true}' | Out-Null
   Triage 'Wishlist/Planned.md'
@@ -332,6 +332,7 @@ kept
   $planCalls = @(Calls | Where-Object step -eq 'plan').Count
   Check "plan: a planned system's plan stopped part-way -> needs you, Build plan kept" (
     (Note 'Wishlist/Planned.md') -match '(?m)^status: open$' -and @((Proj 'PLN').issues | Where-Object name -match '^Build plan').Count -eq 1)
+  Check "plan: the idea note's priority (core) becomes the Build plan's (high)" (@((Proj 'PLN').issues | Where-Object name -match '^Build plan')[0].priority -eq 'high')
   Write-Note 'Wishlist/Planned.md' ((Note 'Wishlist/Planned.md') -replace '(?m)^status: open$', 'status: ready')
   Triage 'Wishlist/Planned.md'
   $out = Run (Fixture 'planned' $rPl)

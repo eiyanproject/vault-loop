@@ -20,6 +20,8 @@ Write an idea note in the inbox vault (`docs/PHASE1.md`):
 
 - `type: idea`, `systems:` naming **one** system that is **not** in the registry
 - `status: ready`
+- optional: `priority:` (`urgent`, `core`, `should`, `nice`): the Build plan's
+  priority, which every item of the build then takes (else Medium)
 - optional: `plan: <folder>` (a plan vault next to the inbox vault; its
   `Roadmap.md` is read first), `repo: owner/name` (else the loop's GitHub owner
   plus the system id), `visibility: public` or `private` (else private)
@@ -124,7 +126,7 @@ Only ticked lines exist as items, so the chain only ever starts those, and only
 when `autoStart` contains `build` (with `autoStart` empty you start each one
 yourself by moving it to Approved). It does not wait for the planner: a build approved at 10:00 starts the same day
 and moves as fast as the cap allows. A build's next item takes the **Build plan's
-priority** (Medium unless you change it in Plane): it goes after every candidate
+priority** (the idea note's `priority:`, else Medium; you can change it in Plane): it goes after every candidate
 of higher priority and before lower, so errors and urgent or core work go first.
 Raise the Build plan to High to keep pace with core work. Items with no Module
 (scope creep, later triage) are not part of the chain: they wait in Proposed
