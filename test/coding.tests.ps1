@@ -241,6 +241,20 @@ try {
   Check "cap: the coding job stays queued" (@(Jobs | Where-Object ref -eq $i9.id)[0].status -eq 'queued' -and (StateOf 'ALP' $i9.sequence_id) -eq 'Approved')
   Check "cap: other jobs still run" (@(Jobs | Where-Object ref -eq 'Discussions/x.md')[0].status -eq 'done')
   Check "cap: the run says why" ($out -match 'daily cap reached')
+  $j9id = [long]@(Jobs | Where-Object ref -eq $i9.id)[0].id
+  Check "cap: the waiting job is remembered until midnight" (@((Get-Content -Raw (Join-Path $cfgDir 'state.json') | ConvertFrom-Json).waiting.ids) -contains $j9id)
+  # A Plane job behind the waiting one that needs no Claude (here: an item that is gone) still runs.
+  Enqueue 'no-such-item'
+  $out = Run 'ok'
+  Check "cap: a no-Claude Plane job behind a waiting one still runs" (@(Jobs | Where-Object ref -eq 'no-such-item')[0].status -eq 'done')
+  Check "cap: the waiting job is not claimed again" ((@(Jobs | Where-Object ref -eq $i9.id)[0].attempts -eq 1) -and (StateOf 'ALP' $i9.sequence_id) -eq 'Approved')
+  # Run now's "Start a Plane item": by key, past the cap, before older jobs.
+  $i10 = New-ApprovedItem 'ALP' 'Started by hand' $null
+  Invoke-RestMethod -Method Post "$($n8n.Url)/_enqueue" -ContentType 'application/json' -Body (@{ kind = 'plane-item'; ref = "ALP-$($i10.sequence_id)"; source = 'run-now' } | ConvertTo-Json) | Out-Null
+  $out = Run 'ok'
+  $j10 = @(Jobs | Where-Object ref -eq "ALP-$($i10.sequence_id)")[0]
+  Check "run now: the item is coded past the cap" ($j10.status -eq 'done' -and $j10.detail -match 'pull/' -and (StateOf 'ALP' $i10.sequence_id) -eq 'In review')
+  Check "run now: the capped job still waits" (@(Jobs | Where-Object ref -eq $i9.id)[0].status -eq 'queued')
 
   # --- the usage limit ---------------------------------------------------------------
   Set-Config 100

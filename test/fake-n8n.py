@@ -4,9 +4,9 @@ for testing pc/worker.ps1. For tests only.
 Usage: python -I test/fake-n8n.py <worker-token>
 Prints the port it listens on (127.0.0.1) as its first line.
 
-  POST /webhook/vault-loop/jobs/next    -> {"job": {...}} oldest queued (of "kinds", if given), now running; or {"job": null}
+  POST /webhook/vault-loop/jobs/next    -> {"job": {...}} oldest queued (of "kinds", if given; not in "skip"), now running; or {"job": null}
   POST /webhook/vault-loop/jobs/peek    {"kinds": [...]} (optional) -> {"queued": n, "running": n}; changes nothing
-  POST /webhook/vault-loop/jobs/report  {"id", "status": done|failed, "detail"} -> {"ok": true}
+  POST /webhook/vault-loop/jobs/report  {"id", "status": done|failed|queued, "detail"} -> {"ok": true}
 Both need the X-Worker-Token header, like the real workflow (403 otherwise).
 
 Test hooks, no token: POST /_enqueue {"kind", "ref"} -> the job; GET /_jobs -> all jobs.
@@ -59,7 +59,7 @@ class H(BaseHTTPRequestHandler):
             return
         if path == "/_enqueue":
             b = self.body()
-            job = {"id": len(JOBS) + 1, "kind": b["kind"], "ref": b.get("ref", ""), "source": "test",
+            job = {"id": len(JOBS) + 1, "kind": b["kind"], "ref": b.get("ref", ""), "source": b.get("source", "test"),
                    "status": "queued", "attempts": 0, "detail": ""}
             JOBS.append(job)
             return self.send(200, job)
@@ -67,8 +67,14 @@ class H(BaseHTTPRequestHandler):
             return self.send(403, {"message": "Authorization data is wrong!"})
         if path == "/webhook/vault-loop/jobs/next":
             # Like the workflow: {"kinds": [...]} limits the pick to those kinds.
-            kinds = self.body().get("kinds") or None
-            job = next((j for j in JOBS if j["status"] == "queued" and (not kinds or j["kind"] in kinds)), None)
+            # {"skip": [ids]} leaves those out.
+            b = self.body()   # read once: a second read waits for bytes that never come
+            kinds = b.get("kinds") or None
+            skip = set(b.get("skip") or [])
+            # Run now's jobs first, then the oldest.
+            pool = sorted(JOBS, key=lambda j: (j["source"] != "run-now", j["id"]))
+            job = next((j for j in pool if j["status"] == "queued" and j["id"] not in skip
+                        and (not kinds or j["kind"] in kinds)), None)
             if job:
                 job["status"] = "running"
                 job["attempts"] += 1
@@ -81,7 +87,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/webhook/vault-loop/jobs/report":
             b = self.body()
             job = next((j for j in JOBS if j["id"] == b.get("id")), None)
-            if not job or job["status"] != "running" or b.get("status") not in ("done", "failed"):
+            if not job or job["status"] != "running" or b.get("status") not in ("done", "failed", "queued"):
                 return self.send(400, {"ok": False, "error": "unknown or not running job, or bad status"})
             job["status"] = b["status"]
             job["detail"] = b.get("detail", "")

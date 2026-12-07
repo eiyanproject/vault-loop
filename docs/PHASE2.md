@@ -10,7 +10,7 @@ through n8n's API.
 | Trigger | Queues | Notes |
 |---|---|---|
 | **Plane webhook** `POST /webhook/vault-loop/plane` | `plane-item` for a work item moved to **Approved**, `plane-merge` for one moved to **Merge** | Other states and non-item events are ignored. If Plane's payload carries no state name, the item is queued anyway and the worker checks it |
-| **Run now** form `/form/vault-loop/run-now` | `scan` (look for notes marked `status: ready`), `triage` for one note, `plan-day` (Plan now), or requeues a `failed` job by id | Open it from the phone, or make it a Homarr tile |
+| **Run now** form `/form/vault-loop/run-now` | `scan` (look for notes marked `status: ready`), `triage` for one note, `plan-day` (Plan now), `plane-item` for one Approved item by key (Start a Plane item: goes first, past the daily cap), or requeues a `failed` job by id | Open it from the phone, or make it a Homarr tile |
 | **Every 15 minutes** | `scan` | Also marks a job `failed` when a worker claimed it and sent no report within 2 hours |
 | **Every minute**: Syncthing events | `triage` for each `.md` note CT 107 received in `Errors/`, `Improvements/`, `Housekeeping/` or `Wishlist/` | Waits until the vault folder is idle again, so one sync gives one job per note and never a half-written file. Notes elsewhere in the vault queue nothing (`docs/PHASE1.md` section 2) |
 

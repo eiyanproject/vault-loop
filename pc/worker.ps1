@@ -712,6 +712,15 @@ try {
 
   # A Plane item by id, searched across the projects: proj, item, key, url, state name.
   function Find-PlaneItem([string]$itemId) {
+    # Run now's "Start a Plane item" gives the key (HOME-1) instead of the id.
+    if ($itemId -match '^([A-Za-z0-9]+)-(\d+)$') {
+      $p = @(if (-not $script:projects) { $script:projects = @(Get-All '/projects/') }; $script:projects) | Where-Object { "$($_.identifier)" -eq $Matches[1].ToUpper() } | Select-Object -First 1
+      $seq = [int]$Matches[2]
+      if (-not $p) { return $null }
+      $hit = @(Get-All "/projects/$($p.id)/issues/") | Where-Object { [int]$_.sequence_id -eq $seq } | Select-Object -First 1
+      if (-not $hit) { return $null }
+      $itemId = "$($hit.id)"
+    }
     foreach ($p in @(if (-not $script:projects) { $script:projects = @(Get-All '/projects/') }; $script:projects)) {
       $r = Invoke-Plane GET "/projects/$($p.id)/issues/$itemId/" -Allow 404
       if ($r -and -not ($r.PSObject.Properties.Name -contains 'HttpAllowed')) {
@@ -1116,6 +1125,14 @@ esac
       return @{ status = 'done'; detail = "${key}: needs you - $why"; outcome = 'needs-you'
                 alert = @{ title = "Needs you: $key"; msg = $why; priority = 'high'; tags = 'raising_hand'; click = $itemUrl } }
     }
+    # Everything above uses no Claude, so it ran even while coding waits. From here it is a
+    # coding run: the daily cap, a usage-limit pause and one per run apply, and a job that
+    # must wait goes back to the queue. Run now's "Start a Plane item" (source run-now) is the
+    # owner's own start: it skips the cap and one-per-run, never a usage-limit pause.
+    $block = Get-CodingBlock
+    if ($job.source -eq 'run-now') { if ($block -notlike 'paused*') { $block = $null } }
+    elseif ($script:codedThisRun) { $block = 'one coding job per run' }
+    if ($block) { return @{ status = 'queued'; detail = "${key} waits: $block"; waits = $block } }
     $claudeToken = Get-Secret 'claude-token' $null
     $ghToken = Get-Secret 'github-token' 'gh auth token'
     if (-not $claudeToken) { throw "no claude-token in $ConfigDir - run worker.ps1 -Install ... -Apply (it asks for it)" }
@@ -1129,6 +1146,7 @@ esac
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $s.codingStarts = @(@($s.codingStarts | Where-Object { [long]$_ -ge $now - 7 * 86400 }) + $now)
     Save-State $s
+    $script:codedThisRun = $true
     Set-ItemState $proj $item 'Agent working'
     Update-TicketNote $item @{ status = 'in-progress' } "agent working on $key" $null
 
@@ -1347,15 +1365,22 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
       if ($pd.alert) { Send-Alert $pd.alert }
     }
   } catch { Log "  (the daily planner failed: $($_.Exception.Message))" }
+  # Coding jobs put back this run, and (state.waiting) those put back for the cap or a
+  # pause until it ends: jobs/next skips them, so the jobs behind them are reached.
+  $runSkip = @()
   while ($handled -lt $MaxJobs -and ((Get-Date) - $started).TotalSeconds -lt $MaxSeconds) {
-    # At most one coding job per run, and none while capped or paused: those
-    # stay queued, and the other kinds still go through.
+    # At most one coding job per run, and none while capped or paused: Invoke-Coding puts
+    # those back. Plane jobs that need no Claude (a Build plan start, a decision, the Release
+    # gate, an item no longer Approved) and the owner's Run now start go through meanwhile.
     $block = if ($codedThisRun) { 'one coding job per run' } else { Get-CodingBlock }
     # Merges use no Claude, so they go through while coding is capped or paused.
     # The planner needs Claude, so plan-day waits only for a usage-limit pause, not for the cap.
-    $kinds = @('triage', 'scan', 'plane-merge')
+    $kinds = @('triage', 'scan', 'plane-merge', 'plane-item')
     if ([long](Get-State).pausedUntil -le [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) { $kinds += 'plan-day' }
-    $next = if ($block) { Invoke-Queue 'next' @{ kinds = $kinds } } else { Invoke-Queue 'next' @{} }
+    $st = Get-State
+    $waiting = if ($st.waiting -and [long]$st.waiting.until -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) { @($st.waiting.ids) } else { @() }
+    $skip = @(@($runSkip) + @($waiting) | Where-Object { $_ } | ForEach-Object { [long]$_ } | Select-Object -Unique)
+    $next = if ($block) { Invoke-Queue 'next' @{ kinds = $kinds; skip = $skip } } else { Invoke-Queue 'next' @{ skip = $skip } }
     $job = $next.job
     if (-not $job) {
       if ($block -and -not $codedThisRun) { Write-Host "Coding jobs wait: $block." }   # not logged: it would repeat every 2 minutes
@@ -1368,7 +1393,7 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
       $res = switch ($job.kind) {
         'triage'     { Invoke-Triage $job.ref }
         'scan'       { Invoke-Scan }
-        'plane-item' { $codedThisRun = $true; Invoke-Coding $job }
+        'plane-item' { Invoke-Coding $job }
         'plane-merge' { Invoke-Merge $job }
         'plan-day'   { Invoke-PlanDay }
         default      { @{ status = 'failed'; detail = "unknown job kind '$($job.kind)'" } }
@@ -1382,6 +1407,27 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
     }
     $detail = "$($res.detail)"
     if ($detail.Length -gt 1000) { $detail = $detail.Substring(0, 1000) + '...' }
+    if ($res.status -eq 'queued') {
+      # A coding run that must wait: back to the queue, skipped for the rest of this run and,
+      # for the cap or a pause, until that ends. Not logged and not counted: it repeats.
+      Invoke-Queue 'report' @{ id = $job.id; status = 'queued'; detail = $detail } | Out-Null
+      $handled--
+      $runSkip += [long]$job.id
+      $until = if ("$($res.waits)" -like 'paused*') { [long](Get-State).pausedUntil }
+               elseif ("$($res.waits)" -like 'daily cap*') { ([DateTimeOffset](Get-Date).Date.AddDays(1)).ToUnixTimeSeconds() }
+               else { 0 }
+      if ($until -gt 0) {
+        $st = Get-State
+        $ids = if ($st.waiting -and [long]$st.waiting.until -eq $until) { @($st.waiting.ids) } else { @() }
+        $st.waiting = @{ until = $until; ids = @(@($ids) + [long]$job.id | Select-Object -Unique) }
+        Save-State $st
+      }
+      Write-Host "job $($job.id) waits: $detail"
+      continue
+    }
+    # As before: any Plane job that ran counts as this run's coding job (one per run, and
+    # the dispatcher starts nothing after it). Jobs that need no Claude still run after it.
+    if ($job.kind -eq 'plane-item') { $codedThisRun = $true }
     Invoke-Queue 'report' @{ id = $job.id; status = $res.status; detail = $detail } | Out-Null
     Log "  -> $($res.status): $detail"
     # After the report: e.g. moving an item back to Approved re-queues it through

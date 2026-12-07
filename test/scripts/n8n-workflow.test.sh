@@ -111,6 +111,14 @@ post jobs/next '{"kinds":["plane-item"]}' -H "X-Worker-Token: $TOKEN" >/dev/null
 eq "kinds filter picks the oldest of that kind" "$(jq -r '.job.ref' /tmp/body)" "item-1"
 post jobs/next '{}' -H "X-Worker-Token: $TOKEN" >/dev/null
 eq "no kinds: the next oldest" "$(jq -r '.job.ref' /tmp/body)" "item-2"
+# A coding job put back (status queued) is queued again; skip leaves it out.
+J2="$(jq -r '.job.id' /tmp/body)"
+eq "report queued accepted" "$(post jobs/report "{\"id\":$J2,\"status\":\"queued\",\"detail\":\"waits: daily cap\"}" -H "X-Worker-Token: $TOKEN")" "200"
+rq "put-back job is queued again" ".[]|select(.id==$J2)|.status" "queued"
+post jobs/next "{\"skip\":[$J2]}" -H "X-Worker-Token: $TOKEN" >/dev/null
+eq "skip leaves the put-back job out" "$(jq -r '.job' /tmp/body)" "null"
+post jobs/next '{}' -H "X-Worker-Token: $TOKEN" >/dev/null
+eq "without skip it is picked again" "$(jq -r '.job.id' /tmp/body)" "$J2"
 
 # Run now: Plan now queues the daily planner
 fpost() { curl -sS -m 30 -o /dev/null -w '%{http_code}' -X POST "$U/form/vault-loop/run-now" -F 'field-0=Plan now' -F 'field-1='; }
@@ -118,6 +126,14 @@ fpost >/dev/null
 rq "Run now: Plan now queues plan-day" '[.[]|select(.kind=="plan-day" and .ref=="run-now" and .status=="queued" and .source=="run-now")]|length' "1"
 fpost >/dev/null
 rq "Plan now twice queues one plan-day" '[.[]|select(.kind=="plan-day")]|length' "1"
+curl -sS -m 30 -o /dev/null -X POST "$U/form/vault-loop/run-now" -F 'field-0=Start a Plane item' -F 'field-1=home-1'
+rq "Run now: Start a Plane item queues plane-item by key" '[.[]|select(.kind=="plane-item" and .ref=="HOME-1" and .source=="run-now" and .status=="queued")]|length' "1"
+post plane '{"event":"issue","action":"updated","data":{"id":"item-9","state":{"name":"Approved"}}}' >/dev/null
+post jobs/next '{"kinds":["plane-item"]}' -H "X-Worker-Token: $TOKEN" >/dev/null
+eq "run-now job goes before older ones" "$(jq -r '.job.ref' /tmp/body)" "HOME-1"
+post jobs/report "{\"id\":$(jq -r '.job.id' /tmp/body),\"status\":\"done\"}" -H "X-Worker-Token: $TOKEN" >/dev/null
+post jobs/next '{"kinds":["plane-item"]}' -H "X-Worker-Token: $TOKEN" >/dev/null
+post jobs/report "{\"id\":$(jq -r '.job.id' /tmp/body),\"status\":\"done\"}" -H "X-Worker-Token: $TOKEN" >/dev/null
 
 # jobs/peek: counts only, claims nothing. First finish the jobs the checks above left running.
 for id in $(rows | jq -r '.[]|select(.status=="running")|.id'); do

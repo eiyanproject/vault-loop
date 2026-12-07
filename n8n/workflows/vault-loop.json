@@ -230,13 +230,16 @@
                   },
                   {
                     "option": "Retry a failed job"
+                  },
+                  {
+                    "option": "Start a Plane item"
                   }
                 ]
               }
             },
             {
               "fieldLabel": "Note path or job id",
-              "placeholder": "Improvements/my-note.md  or  42"
+              "placeholder": "Improvements/my-note.md  or  42  or  HOME-1"
             }
           ]
         },
@@ -262,7 +265,7 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "const f = $input.first().json;\nconst action = f['Action'];\nconst arg = String(f['Note path or job id'] || '').trim();\nif (action === 'Retry a failed job') {\n  if (!/^\\d+$/.test(arg)) throw new Error('Retry needs a job id (a number), got: ' + arg);\n  return [{ json: { retry_id: Number(arg) } }];\n}\nif (action === 'Plan now') {\n  return [{ json: { kind: 'plan-day', source: 'run-now', ref: 'run-now', detail: 'Run now: Plan now' } }];\n}\nif (action === 'Process one note') {\n  if (!arg.endsWith('.md')) throw new Error('Process one note needs a vault path ending in .md, got: ' + arg);\n  return [{ json: { kind: 'triage', source: 'run-now', ref: arg.replace(/^\\/+/, ''), detail: 'Run now' } }];\n}\nreturn [{ json: { kind: 'scan', source: 'run-now', ref: 'ready', detail: 'Run now' } }];\n"
+        "jsCode": "const f = $input.first().json;\nconst action = f['Action'];\nconst arg = String(f['Note path or job id'] || '').trim();\nif (action === 'Retry a failed job') {\n  if (!/^\\d+$/.test(arg)) throw new Error('Retry needs a job id (a number), got: ' + arg);\n  return [{ json: { retry_id: Number(arg) } }];\n}\nif (action === 'Plan now') {\n  return [{ json: { kind: 'plan-day', source: 'run-now', ref: 'run-now', detail: 'Run now: Plan now' } }];\n}\nif (action === 'Start a Plane item') {\n  // The owner's start of an Approved item, by key: the worker runs it next, past the daily cap.\n  if (!/^[A-Za-z0-9]+-\\d+$/.test(arg)) throw new Error('Start a Plane item needs an item key such as HOME-1, got: ' + arg);\n  return [{ json: { kind: 'plane-item', source: 'run-now', ref: arg.toUpperCase(), detail: 'Run now: start ' + arg.toUpperCase() } }];\n}\nif (action === 'Process one note') {\n  if (!arg.endsWith('.md')) throw new Error('Process one note needs a vault path ending in .md, got: ' + arg);\n  return [{ json: { kind: 'triage', source: 'run-now', ref: arg.replace(/^\\/+/, ''), detail: 'Run now' } }];\n}\nreturn [{ json: { kind: 'scan', source: 'run-now', ref: 'ready', detail: 'Run now' } }];\n"
       }
     },
     {
@@ -670,7 +673,7 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Oldest queued job. With {\"kinds\": [...]} in the request body, the oldest of\n// those kinds only: the worker uses it to leave coding jobs queued while its\n// daily cap or a usage-limit pause is in force.\nconst body = $('Worker: next job').first().json.body || {};\nconst kinds = Array.isArray(body.kinds) && body.kinds.length ? body.kinds.map(String) : null;\nconst row = $input.all().map((i) => i.json).filter((j) => j.id && (!kinds || kinds.includes(j.kind)))\n  .sort((a, b) => a.id - b.id)[0];\nif (!row) return [{ json: { job: null, id: -1, attempts: 0 } }];\nconst job = { id: row.id, kind: row.kind, source: row.source, ref: row.ref, detail: row.detail, attempts: (row.attempts || 0) + 1 };\nreturn [{ json: { job, id: row.id, attempts: job.attempts } }];\n"
+        "jsCode": "// Oldest queued job. With {\"kinds\": [...]} in the request body, the oldest of\n// those kinds only: the worker uses it to leave coding jobs queued while its\n// daily cap or a usage-limit pause is in force. {\"skip\": [ids]} leaves those\n// out: coding jobs the worker put back while capped, so it can reach the next.\nconst body = $('Worker: next job').first().json.body || {};\nconst kinds = Array.isArray(body.kinds) && body.kinds.length ? body.kinds.map(String) : null;\nconst skip = new Set(Array.isArray(body.skip) ? body.skip.map(Number) : []);\n// Run now's jobs go first: the owner asked for them.\nconst row = $input.all().map((i) => i.json).filter((j) => j.id && !skip.has(Number(j.id)) && (!kinds || kinds.includes(j.kind)))\n  .sort((a, b) => ((a.source === 'run-now' ? 0 : 1) - (b.source === 'run-now' ? 0 : 1)) || (a.id - b.id))[0];\nif (!row) return [{ json: { job: null, id: -1, attempts: 0 } }];\nconst job = { id: row.id, kind: row.kind, source: row.source, ref: row.ref, detail: row.detail, attempts: (row.attempts || 0) + 1 };\nreturn [{ json: { job, id: row.id, attempts: job.attempts } }];\n"
       }
     },
     {
@@ -876,7 +879,7 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "const b = $input.first().json.body || {};\nconst id = Number(b.id);\nif (!Number.isInteger(id) || id < 1) return [{ json: { ok: false, error: 'id must be a positive integer', id: -1 } }];\nif (b.status !== 'done' && b.status !== 'failed') return [{ json: { ok: false, error: 'status must be done or failed', id: -1 } }];\nreturn [{ json: { ok: true, id, status: b.status, detail: String(b.detail || '').slice(0, 2000) } }];\n"
+        "jsCode": "const b = $input.first().json.body || {};\nconst id = Number(b.id);\nif (!Number.isInteger(id) || id < 1) return [{ json: { ok: false, error: 'id must be a positive integer', id: -1 } }];\n// \"queued\" puts a claimed job back: a coding job the worker can't run yet (cap or pause).\nif (b.status !== 'done' && b.status !== 'failed' && b.status !== 'queued') return [{ json: { ok: false, error: 'status must be done, failed or queued', id: -1 } }];\nreturn [{ json: { ok: true, id, status: b.status, detail: String(b.detail || '').slice(0, 2000) } }];\n"
       }
     },
     {

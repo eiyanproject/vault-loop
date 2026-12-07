@@ -224,7 +224,17 @@ and nothing is lost; triage keeps running.
   from `~\.vault-loop\state.json` (or set it to `0`).
 - *Daily cap:* `maxCodingPerDay` coding starts since local midnight (default 3;
   runs that fail count too). Waiting jobs run after midnight, or raise the
-  number in `~\.vault-loop\config.json`.
+  number in `~\.vault-loop\config.json` (read on every run). Raising it lets the
+  oldest waiting jobs run first.
+- While coding waits, the worker still claims Plane jobs and runs every one that
+  needs no Claude: a Build plan start (creating the repo), a decision, the Release
+  gate, an item no longer Approved. A job that needs Claude goes back to the queue
+  and is skipped until the cap resets (or the pause ends), listed in
+  `state.json` `waiting`, so the jobs behind it are reached.
+- *Start one item now:* Run now → **Start a Plane item**, with its key
+  (`HOME-1`). The item must already be **Approved**. Its job goes ahead of every
+  other job and runs past the daily cap and one-per-run (it still counts as a
+  start); a usage-limit pause still holds it.
 - To see which: run `pwsh -File pc\worker.ps1` by hand. With a coding job
   waiting it prints `Coding jobs wait: paused for the usage limit until ...` or
   `daily cap reached (n of m coding jobs today)`. There is no alert for the cap.

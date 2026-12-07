@@ -31,7 +31,7 @@ to the internet.
 | Endpoint | Caller → receiver | Auth | Purpose |
 |---|---|---|---|
 | `POST http://<loop-ip>:5678/webhook/vault-loop/plane` | Plane → n8n | LAN only; Plane may only send to n8n's address (`WEBHOOK_ALLOWED_IPS`) | Work item events; an item moved to **Approved** queues a job |
-| `GET/POST http://<loop-ip>:5678/form/vault-loop/run-now` | You (phone/PC) → n8n | LAN / Tailscale; or `https://<n8n-host>/form/...` behind Access | Run now form: scan for `ready` notes, process one note, retry a failed job, **Plan now** (queues `plan-day`) |
+| `GET/POST http://<loop-ip>:5678/form/vault-loop/run-now` | You (phone/PC) → n8n | LAN / Tailscale; or `https://<n8n-host>/form/...` behind Access | Run now form: scan for `ready` notes, process one note, retry a failed job, **Plan now** (queues `plan-day`), **Start a Plane item** (by key; runs next, past the daily cap) |
 | `POST http://<loop-ip>:5678/webhook/vault-loop/jobs/next` | PC worker → n8n | header `X-Worker-Token` | Claim the oldest queued job |
 | `POST http://<loop-ip>:5678/webhook/vault-loop/jobs/peek` | PC worker → n8n | header `X-Worker-Token` | Count queued and running jobs, for the `kinds` in the body (all kinds if none); claims nothing |
 | `POST http://<loop-ip>:5678/webhook/vault-loop/jobs/report` | PC worker → n8n | header `X-Worker-Token` | Report a job `done` or `failed` |

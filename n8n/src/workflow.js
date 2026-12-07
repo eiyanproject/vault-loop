@@ -138,8 +138,8 @@ node('Run now', 'n8n-nodes-base.formTrigger', 2.2, {
   formDescription: 'Queue work for the PC worker now instead of waiting for the next sync or sweep.',
   formFields: { values: [
     { fieldLabel: 'Action', fieldType: 'dropdown', requiredField: true,
-      fieldOptions: { values: [{ option: 'Scan for ready notes' }, { option: 'Process one note' }, { option: 'Plan now' }, { option: 'Retry a failed job' }] } },
-    { fieldLabel: 'Note path or job id', placeholder: 'Improvements/my-note.md  or  42' },
+      fieldOptions: { values: [{ option: 'Scan for ready notes' }, { option: 'Process one note' }, { option: 'Plan now' }, { option: 'Retry a failed job' }, { option: 'Start a Plane item' }] } },
+    { fieldLabel: 'Note path or job id', placeholder: 'Improvements/my-note.md  or  42  or  HOME-1' },
   ] },
   options: {
     path: 'vault-loop/run-now',
@@ -157,6 +157,11 @@ if (action === 'Retry a failed job') {
 }
 if (action === 'Plan now') {
   return [{ json: { kind: 'plan-day', source: 'run-now', ref: 'run-now', detail: 'Run now: Plan now' } }];
+}
+if (action === 'Start a Plane item') {
+  // The owner's start of an Approved item, by key: the worker runs it next, past the daily cap.
+  if (!/^[A-Za-z0-9]+-\\d+$/.test(arg)) throw new Error('Start a Plane item needs an item key such as HOME-1, got: ' + arg);
+  return [{ json: { kind: 'plane-item', source: 'run-now', ref: arg.toUpperCase(), detail: 'Run now: start ' + arg.toUpperCase() } }];
 }
 if (action === 'Process one note') {
   if (!arg.endsWith('.md')) throw new Error('Process one note needs a vault path ending in .md, got: ' + arg);
@@ -303,11 +308,14 @@ link('Worker: next job', 'Queued jobs');
 code('Pick oldest', `
 // Oldest queued job. With {"kinds": [...]} in the request body, the oldest of
 // those kinds only: the worker uses it to leave coding jobs queued while its
-// daily cap or a usage-limit pause is in force.
+// daily cap or a usage-limit pause is in force. {"skip": [ids]} leaves those
+// out: coding jobs the worker put back while capped, so it can reach the next.
 const body = $('Worker: next job').first().json.body || {};
 const kinds = Array.isArray(body.kinds) && body.kinds.length ? body.kinds.map(String) : null;
-const row = $input.all().map((i) => i.json).filter((j) => j.id && (!kinds || kinds.includes(j.kind)))
-  .sort((a, b) => a.id - b.id)[0];
+const skip = new Set(Array.isArray(body.skip) ? body.skip.map(Number) : []);
+// Run now's jobs go first: the owner asked for them.
+const row = $input.all().map((i) => i.json).filter((j) => j.id && !skip.has(Number(j.id)) && (!kinds || kinds.includes(j.kind)))
+  .sort((a, b) => ((a.source === 'run-now' ? 0 : 1) - (b.source === 'run-now' ? 0 : 1)) || (a.id - b.id))[0];
 if (!row) return [{ json: { job: null, id: -1, attempts: 0 } }];
 const job = { id: row.id, kind: row.kind, source: row.source, ref: row.ref, detail: row.detail, attempts: (row.attempts || 0) + 1 };
 return [{ json: { job, id: row.id, attempts: job.attempts } }];
@@ -370,7 +378,8 @@ code('Check report', `
 const b = $input.first().json.body || {};
 const id = Number(b.id);
 if (!Number.isInteger(id) || id < 1) return [{ json: { ok: false, error: 'id must be a positive integer', id: -1 } }];
-if (b.status !== 'done' && b.status !== 'failed') return [{ json: { ok: false, error: 'status must be done or failed', id: -1 } }];
+// "queued" puts a claimed job back: a coding job the worker can't run yet (cap or pause).
+if (b.status !== 'done' && b.status !== 'failed' && b.status !== 'queued') return [{ json: { ok: false, error: 'status must be done, failed or queued', id: -1 } }];
 return [{ json: { ok: true, id, status: b.status, detail: String(b.detail || '').slice(0, 2000) } }];
 `, [420, 1300]);
 link('Worker: report', 'Check report');
