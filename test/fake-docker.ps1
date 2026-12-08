@@ -56,7 +56,7 @@ for ($i = 1; $i -lt $args.Count; $i++) {
     '--name' { $i++; $name = "$($args[$i])" }
   }
 }
-Add-Content (Join-Path $root 'calls.log') (@{ step = $step; name = $name; env = $envNames; mounts = @($mounts.Keys | Sort-Object); ro = @($ro.Keys | Sort-Object); secretOnCmd = $secretOnCmd } | ConvertTo-Json -Compress)
+Add-Content (Join-Path $root 'calls.log') (@{ step = $step; name = $name; env = $envNames; mounts = @($mounts.Keys | Sort-Object); ro = @($ro.Keys | Sort-Object); secretOnCmd = $secretOnCmd; repo = "$env:REPO" } | ConvertTo-Json -Compress)
 # Real bash fails on a script with Windows line endings (`set: -\r: invalid option`).
 if ("$($args[-1])".Contains("`r")) { Write-Output "bash: line 1: set: -`r: invalid option"; exit 2 }
 

@@ -110,6 +110,18 @@ Text after the table.
     . (Join-Path $root 'pc\loop-common.ps1')
     Set-PlaneClient $base 'ws' $token
     Check "Get-Me returns the token's user" ((Get-Me).id -eq 'u-bot')
+
+    # Get-RepoAnswer: the owner's reply to "which repo?"
+    $rs = @('eiyanproject/catalog-api', 'eiyanproject/catalog-ui')
+    Check "repo answer: short name picks it" ((Get-RepoAnswer 'do it in catalog-ui please' $rs).Repo -eq 'eiyanproject/catalog-ui')
+    Check "repo answer: full name picks it" ((Get-RepoAnswer 'eiyanproject/catalog-api' $rs).Repo -eq 'eiyanproject/catalog-api')
+    Check "repo answer: 'Split the item per repo.' splits" ((Get-RepoAnswer 'Split the item per repo.' $rs).Split)
+    Check "repo answer: one named repo beats split" ((Get-RepoAnswer 'no split, just catalog-api' $rs).Repo -eq 'eiyanproject/catalog-api')
+    Check "repo answer: both named, no split: no answer" ($null -eq (Get-RepoAnswer 'catalog-api and catalog-ui' $rs))
+    Check "repo answer: both named with split: split" ((Get-RepoAnswer 'split: catalog-api and catalog-ui' $rs).Split)
+    Check "repo answer: unrelated text: no answer" ($null -eq (Get-RepoAnswer 'the github token should live in the command center' $rs))
+    Check "repo answer: a longer name is not the short one" ($null -eq (Get-RepoAnswer 'see catalog-api-v2' $rs))
+    Check "repo answer: 'splitting' is not split" ($null -eq (Get-RepoAnswer 'stop splitting hairs' $rs))
     $r0 = (Invoke-RestMethod "$base/_count").requests
     $null = Get-Me; $null = Get-Me
     Check "Get-Me: cached for the run (no second request)" (((Invoke-RestMethod "$base/_count").requests - $r0) -eq 0)

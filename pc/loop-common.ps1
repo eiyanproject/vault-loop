@@ -1,5 +1,21 @@
 # Shared by pc\setup-plane.ps1 and pc\worker.ps1. Dot-source it:  . "$PSScriptRoot\loop-common.ps1"
 
+# The owner's answer, in one comment, to "which repo?" for a system with several:
+# @{ Repo = 'owner/name' } when it names exactly one of $repos (full name, or the short
+# name as a whole word), @{ Split = $true } when it says split, else $null. Naming one
+# repo beats 'split', so "split - no, just catalog-api" picks catalog-api. The bot's own
+# question quotes every repo and the word split, so callers must skip bot comments.
+function Get-RepoAnswer([string]$text, [string[]]$repos) {
+  if (-not $text) { return $null }
+  $named = @($repos | Where-Object {
+    $short = ($_ -split '/')[-1]
+    $text -match "(?i)(?<![\w./-])($([regex]::Escape($_))|$([regex]::Escape($short)))(?![\w/-])"
+  })
+  if ($named.Count -eq 1) { return @{ Repo = "$($named[0])" } }
+  if ($text -match '(?i)\bsplit\b') { return @{ Split = $true } }
+  return $null
+}
+
 function Read-Registry([string]$path) {
   if (-not (Test-Path -LiteralPath $path)) { throw "registry not found: $path" }
   $lines = Get-Content -LiteralPath $path -Encoding utf8

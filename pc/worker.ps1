@@ -941,17 +941,22 @@ echo "pushed"
         }
       }
       $row = @(Read-Registry $registryPath) | Where-Object { $_.Identifier -eq $proj.identifier } | Select-Object -First 1
-      if (-not $row -or $row.Repos.Count -ne 1) { return & $needsYou "$($proj.identifier) has no single repo in the registry" 'done' }
+      if (-not $row -or -not @($row.Repos).Count) { return & $needsYou "$($proj.identifier) has no repo in the registry" 'done' }
       $prs = @(Get-All "/projects/$($proj.id)/issues/$($item.id)/links/" | ForEach-Object { "$($_.url)".TrimEnd('/') } |
                Where-Object { $_ -match '^https://github\.com/[^/]+/[^/]+/pull/\d+$' } | Select-Object -Unique)
       # No PR: the work may be commits made on this PC and never pushed. Your move to Merge
       # pushes them (never for an auto-merge, which always has its PR).
-      if ($prs.Count -eq 0 -and -not $Auto) { return Invoke-LocalPush $row $proj $item $key $itemUrl $needsYou }
+      if ($prs.Count -eq 0 -and -not $Auto) {
+        $pick = Resolve-ItemRepo $proj $item $row
+        if (-not $pick.Repo) { return & $needsYou "no pull request is linked, and $(if ($pick.Split) { 'a split item has nothing to push itself: merge its per-repo sub-items' } else { $pick.Why })" 'done' }
+        return Invoke-LocalPush $pick.Repo $proj $item $key $itemUrl $needsYou
+      }
       if ($prs.Count -eq 0) { return & $needsYou 'no pull request is linked on the item' 'done' }
       if ($prs.Count -gt 1) { return & $needsYou "several pull requests are linked ($($prs -join ', ')): remove all but one" 'done' }
       $prUrl = $prs[0]
       $prRepo = ([regex]::Match($prUrl, 'github\.com/([^/]+/[^/]+)/pull/')).Groups[1].Value
-      if ($prRepo -ine $row.Repos[0]) { return & $needsYou "the linked PR is in $prRepo, but $($row.System)'s repo is $($row.Repos[0])" 'done' }
+      # Any of the system's registry repos (the PR itself says which one); never another.
+      if (-not @($row.Repos | Where-Object { "$_" -ieq $prRepo }).Count) { return & $needsYou "the linked PR is in $prRepo, which is not one of $($row.System)'s repos ($($row.Repos -join ', '))" 'done' }
       $ghToken = Get-Secret 'github-token' 'gh auth token'
       if (-not $ghToken) { throw "no GitHub token: put one in $ConfigDir\github-token or sign in with gh" }
 
@@ -1034,6 +1039,7 @@ esac
       Set-ItemState $proj $item 'Done'
       Add-ItemComment $proj $item "vault-loop: $prUrl $how$br."
       Update-TicketNote $item @{ status = 'done' } "merged ${key}: [$prUrl]($prUrl)" $null
+      Complete-SplitParent $proj $item
       # Last and on its own: the PR is merged, so a failed state write must not send it to Needs you.
       try { Set-PendingMerge "$($item.id)" $null } catch { Log "  (could not clear the pending merge of ${key}: $($_.Exception.Message))" }
       return @{ status = 'done'; detail = "${key}: $prUrl $how$br"
@@ -1067,6 +1073,85 @@ esac
   }
 
   # The top-level folders under $checkoutsRoot whose origin is github.com/<repo> (any URL form).
+  # Which of a system's repos an item is for: @{ Repo } | @{ Split } | @{ Why }.
+  # One repo: that one. Several: the item's own 'Repo: owner/name' line (a sub-item made by
+  # a split carries one), else the owner's newest comment that answers - naming exactly one
+  # of the repos (full or short name) picks it, 'split' asks for one sub-item per repo.
+  # Without this a multi-repo item went back to Needs you on every approval and the
+  # owner's reply was never read (CAT, 2026-12-08).
+  function Resolve-ItemRepo($proj, $item, $row) {
+    $repos = @($row.Repos)
+    if ($repos.Count -eq 0) { return @{ Why = "$($row.System) has no repo yet" } }
+    if ($repos.Count -eq 1) { return @{ Repo = "$($repos[0])" } }
+    $desc = ConvertFrom-Html "$($item.description_html)"
+    if ($desc -match '(?m)^\s*Repo:\s*([\w.-]+/[\w.-]+)\s*$') {
+      $want = $Matches[1]; $hit = @($repos | Where-Object { "$_" -ieq $want })
+      if ($hit.Count) { return @{ Repo = "$($hit[0])" } }
+    }
+    $me = "$((Get-Me).id)"
+    # Newest first: by created_at (ISO, so it sorts as text), list order reversed for ties.
+    $all = @(Get-All "/projects/$($proj.id)/issues/$($item.id)/comments/" | Where-Object { "$($_.created_by)" -ne $me })
+    [array]::Reverse($all)
+    $mine = @($all | Sort-Object { "$($_.created_at)" } -Descending -Stable)
+    foreach ($c in $mine) {
+      $ans = Get-RepoAnswer (ConvertFrom-Html "$($c.comment_html)") $repos
+      if ($ans) { return $ans }
+    }
+    $short = ($repos | ForEach-Object { ($_ -split '/')[-1] }) -join ' or '
+    return @{ Why = "$($row.System) has $($repos.Count) repos ($($repos -join ', ')). Comment the repo to use ($short), or 'split' for one sub-item per repo, then approve it again" }
+  }
+
+  # Split an approved multi-repo item: one sub-item per repo, each Approved with a
+  # 'Repo:' line, so each is coded and reviewed on its own. Idempotent: a sub-item that
+  # exists already (same external id) is kept. The parent waits in Agent working and
+  # closes when every sub-item is Done (Complete-SplitParent).
+  function Split-ItemPerRepo($proj, $item, $row, [string]$key) {
+    $approved = @(Get-All "/projects/$($proj.id)/states/") | Where-Object { $_.name -eq 'Approved' } | Select-Object -First 1
+    if (-not $approved) { throw "$($proj.identifier) has no Approved state" }
+    $kids = @(Get-All "/projects/$($proj.id)/issues/") | Where-Object { "$($_.parent)" -eq "$($item.id)" }
+    $base = if ($item.external_source -eq 'vault-loop' -and $item.external_id) { "$($item.external_id)" } else { "plane/$($item.id)" }
+    $labels = @(if ($item.PSObject.Properties.Name -contains 'labels') { @($item.labels) | ForEach-Object { if ($_ -is [string]) { $_ } else { "$($_.id)" } } })
+    $made = @()
+    foreach ($r in @($row.Repos)) {
+      # '#split#' keeps a third '#' part: Update-TicketNote then logs on the ticket note
+      # without marking it done - the parent does that when it closes.
+      $ext = "$base#split#$r"
+      $old = $kids | Where-Object { "$($_.external_id)" -eq $ext } | Select-Object -First 1
+      if ($old) { $made += "$($proj.identifier)-$($old.sequence_id)"; continue }
+      $b = @{ name = "$($item.name) ($(($r -split '/')[-1]))"; state = $approved.id; parent = "$($item.id)"; labels = $labels
+              description_html = "$($item.description_html)<p>Repo: $r</p>"
+              priority = $(if ($item.priority) { "$($item.priority)" } else { 'none' })
+              external_source = $(if ($item.external_source -eq 'vault-loop') { 'vault-loop' } else { 'vault-loop-split' }); external_id = $ext }
+      $new = Invoke-Plane POST "/projects/$($proj.id)/issues/" $b
+      $made += "$($proj.identifier)-$($new.sequence_id)"
+    }
+    Set-ItemState $proj $item 'Agent working'
+    Add-ItemComment $proj $item "vault-loop: split per repo into $($made -join ', '). Each is coded on its own; this item closes when they are all Done."
+    Update-TicketNote $item @{ status = 'in-progress' } "split ${key} per repo: $($made -join ', ')" $null
+    return $made
+  }
+
+  # A sub-item of a split went Done: when all its siblings are Done too, close the parent.
+  # Best-effort - the merge that called it has already succeeded.
+  function Complete-SplitParent($proj, $item) {
+    try {
+      if ("$($item.external_id)" -notmatch '#split#' -or -not $item.parent) { return }
+      $all = @(Get-All "/projects/$($proj.id)/issues/")
+      $parent = $all | Where-Object { "$($_.id)" -eq "$($item.parent)" } | Select-Object -First 1
+      if (-not $parent) { return }
+      $done = @(Get-All "/projects/$($proj.id)/states/") | Where-Object { $_.name -eq 'Done' } | Select-Object -First 1
+      $kids = @($all | Where-Object { "$($_.parent)" -eq "$($parent.id)" -and "$($_.external_id)" -match '#split#' })
+      if (-not $done -or -not $kids.Count) { return }
+      if (@($kids | Where-Object { "$($_.id)" -ne "$($item.id)" -and "$($_.state)" -ne "$($done.id)" }).Count) { return }
+      if ("$($parent.state)" -eq "$($done.id)") { return }
+      $pkey = "$($proj.identifier)-$($parent.sequence_id)"
+      Set-ItemState $proj $parent 'Done'
+      Add-ItemComment $proj $parent "vault-loop: every per-repo sub-item is Done."
+      Update-TicketNote $parent @{ status = 'done' } "done ${pkey}: every per-repo sub-item is Done" $null
+      Log "  closed ${pkey}: its per-repo sub-items are all Done"
+    } catch { Log "  (could not close the split parent of $($item.id): $($_.Exception.Message))" }
+  }
+
   function Find-Checkouts([string]$repo) {
     $want = [regex]::Escape($repo.ToLowerInvariant())
     return @(Get-ChildItem -LiteralPath $checkoutsRoot -Directory -ErrorAction SilentlyContinue | Where-Object {
@@ -1077,8 +1162,7 @@ esac
 
   # The owner moved an item with no PR to Merge: push the commits the local checkout's default
   # branch has and GitHub doesn't, as a fast-forward (never a force push), then Done.
-  function Invoke-LocalPush($row, $proj, $item, [string]$key, [string]$itemUrl, [scriptblock]$needsYou) {
-    $repo = "$($row.Repos[0])"
+  function Invoke-LocalPush([string]$repo, $proj, $item, [string]$key, [string]$itemUrl, [scriptblock]$needsYou) {
     $dirs = @(Find-Checkouts $repo)
     if (-not $dirs.Count) { return & $needsYou "no pull request is linked, and there is no local checkout of $repo in $checkoutsRoot to push from" 'done' }
     if ($dirs.Count -gt 1) { return & $needsYou "no pull request is linked, and several local checkouts of $repo exist ($($dirs -join ', ')): keep one" 'done' }
@@ -1107,6 +1191,7 @@ esac
     Set-ItemState $proj $item 'Done'
     Add-ItemComment $proj $item ("vault-loop: $what`n" + (($list | ForEach-Object { "- $_" }) -join "`n"))
     Update-TicketNote $item @{ status = 'done' } "merged ${key}: $what" $null
+    Complete-SplitParent $proj $item
     return @{ status = 'done'; detail = "${key}: $what"
               alert = @{ title = "Pushed: $key"; msg = "$($item.name): $ahead commit(s) to $repo"; priority = 'default'; tags = 'tada'; click = $itemUrl } }
   }
@@ -1130,9 +1215,12 @@ esac
     }
 
     $row = @(Read-Registry $registryPath) | Where-Object { $_.Identifier -eq $proj.identifier } | Select-Object -First 1
-    $why = if (-not $row) { "project $($proj.identifier) is not in the registry" }
-           elseif ($row.Repos.Count -eq 0) { "$($row.System) has no repo yet" }
-           elseif ($row.Repos.Count -gt 1) { "$($row.System) has $($row.Repos.Count) repos ($($row.Repos -join ', ')): which one? Split the item per repo" }
+    $pick = if ($row) { Resolve-ItemRepo $proj $item $row } else { @{ Why = "project $($proj.identifier) is not in the registry" } }
+    if ($pick.Split) {
+      $made = Split-ItemPerRepo $proj $item $row $key
+      return @{ status = 'done'; detail = "${key}: split per repo into $($made -join ', ')" }
+    }
+    $why = $pick.Why
     if ($why) {
       Set-ItemState $proj $item 'Needs you'; Add-ItemComment $proj $item "vault-loop: $why."
       Update-TicketNote $item @{} "needs you on ${key}: $why" $null
@@ -1152,8 +1240,8 @@ esac
     if (-not $claudeToken) { throw "no claude-token in $ConfigDir - run worker.ps1 -Install ... -Apply (it asks for it)" }
     if (-not $ghToken) { throw "no GitHub token: put one in $ConfigDir\github-token or sign in with gh" }
 
-    $repo = $row.Repos[0]
-    $slug = (($item.name.ToLower() -replace '[^a-z0-9]+', '-').Trim('-'))
+    $repo = $pick.Repo
+    $slug =(($item.name.ToLower() -replace '[^a-z0-9]+', '-').Trim('-'))
     if ($slug.Length -gt 40) { $slug = $slug.Substring(0, 40).Trim('-') }
     $branch = "loop/$($key.ToLower())-$slug"
     $s = Get-State

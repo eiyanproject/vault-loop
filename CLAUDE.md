@@ -50,7 +50,7 @@ shell's `~/.bash_logout` turns `exit N` under `set -e` into 1).
 - The loop merges only a PR linked on a Plane item that the owner moved to
   **Merge**, or an item of a build whose approved Build plan carries a non-bot
   comment that is exactly `auto-merge` (the worker moves it to Merge itself and
-  re-checks the comment before merging), and only in that system's registry repo.
+  re-checks the comment before merging), and only in one of that system's registry repos.
   The owner's move to Merge of an item with no PR pushes the PC checkout's
   unpushed commits on the default branch instead: fast-forward only, never forced
   (`docs/PHASE4.md`). A PR that conflicts with its base is updated by merging the

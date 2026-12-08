@@ -63,7 +63,7 @@ the daily cap or a usage-limit pause.
 | Failed or running checks, PR closed | **Needs you**, reason as a comment | done |
 | Auto-merge of a build item, checks still running | stays in **Merge**, retried later (`docs/PHASE5.md`) | done |
 | No PR linked, and the PC's checkout has unpushed commits | pushed to GitHub (below), **Done**, note done | done |
-| No PR and nothing to push, several PRs, or one outside the system's repo | **Needs you**, nothing merged | done |
+| No PR and nothing to push, several PRs, or one outside the system's repos | **Needs you**, nothing merged | done |
 | The merge step fails (GitHub error) | **Needs you**, error as a comment | failed |
 | Item not in Merge any more | unchanged | done, skipped |
 
@@ -122,9 +122,23 @@ token`), passed to git as an HTTP header in the environment, never on the
 command line. Only your own move to Merge does this; an auto-merge always has its
 PR. Nothing is deployed: that stays yours.
 
-The registry (`docs/PHASE1.md` section 3) needs a `Repo` column with exactly one
+The registry (`docs/PHASE1.md` section 3) needs a `Repo` column with at least one
 backticked `owner/name` per system that takes coding jobs, and may have a
 `Vault` column naming the system's own vault folder next to the inbox vault.
+
+**A system with several repos** (catalog: `catalog-api`, `catalog-ui`). The item
+must say which one, and the worker reads the answer instead of asking again:
+
+1. a line `Repo: owner/name` in the item's description, else
+2. your newest comment on the item that answers: naming exactly one of the repos
+   (full or short name, e.g. `catalog-ui`) codes it there; `split` creates one
+   sub-item per repo (`<name> (<repo>)`, Approved, with its `Repo:` line), each
+   coded and reviewed on its own. The parent waits in **Agent working** and goes
+   to **Done** when the last sub-item is merged. Splitting again never
+   duplicates a sub-item.
+
+With no answer it goes to Needs you with the question. Before this, the item went
+back to Needs you on every approval and the comment was never read.
 
 ## Limits
 
@@ -208,7 +222,8 @@ is one of
 - a question from the agent (`vault-loop needs you: ...`),
 - "finished without committing a change", with the agent's notes,
 - "the coding run failed: ...", with the Claude Code session id,
-- "which repo?" (the system has no `Repo` in the registry, or several).
+- "which repo?" (the system has no `Repo` in the registry, or several and no
+  answer yet: comment the repo name or `split`, see the registry note above).
 
 Answer it, fix the cause (the item text, the registry's `Repo` column, or the
 error), then move the item back to **Approved**: Plane's webhook queues it again.

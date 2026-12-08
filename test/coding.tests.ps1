@@ -147,7 +147,42 @@ try {
   $nt = @(Captures | Where-Object { $_.path -eq '/ntfy/topic' -and [uri]::UnescapeDataString($_.query) -match 'title=Needs you: BET-1' })
   Check "alert: needs you, high priority, links the item" ($nt.Count -eq 1 -and $nt[0].query -match 'priority=high' -and [uri]::UnescapeDataString($nt[0].query) -match 'click=https://plane.example.test/ws/browse/BET-1/')
   Check "owner: an item moved to Needs you is assigned to the owner" (@((Item 'BET' 1).assignees) -contains 'u-owner')
-  Check "two repos: Needs you, asks which, no containers" ((StateOf 'BET' 1) -eq 'Needs you' -and (@((Item 'BET' 1).comments)[0].comment_html -match 'which one') -and @(Calls | Where-Object step).Count -eq $before)
+  Check "two repos: Needs you, asks which (repo name or split), no containers" ((StateOf 'BET' 1) -eq 'Needs you' -and (@((Item 'BET' 1).comments)[0].comment_html -match 'Comment the repo to use \(b1 or b2\), or .{1,6}split') -and @(Calls | Where-Object step).Count -eq $before)
+
+  # --- two repos: the owner's comment answers (CAT loop, 2026-12-08) ----------------
+  function OwnerSays($it, [string]$text) {
+    Invoke-RestMethod -Method Post "$($plane.Url)/_comment" -ContentType 'application/json' -Body (@{ project = $pb.id; issue = $it.id; comment_html = "<p>$text</p>"; created_by = 'u-owner' } | ConvertTo-Json) | Out-Null
+  }
+  # Clear only the daily coding count: the rest of state.json (the once-a-day renewal
+  # reminder among it) must survive, or later checks see a second reminder.
+  function ResetCap { $sp_ = Join-Path $cfgDir 'state.json'; if (Test-Path $sp_) { $st_ = Get-Content -Raw $sp_ | ConvertFrom-Json; $st_.codingStarts = @(); $st_ | ConvertTo-Json -Depth 10 | Set-Content $sp_ } }
+  function FetchRepo { @(Calls | Where-Object step -eq 'fetch')[-1].repo }
+  function Approve($it) { Api PATCH "/projects/$($pb.id)/issues/$($it.id)/" @{ state = (StateId 'BET' 'Approved') } | Out-Null; Enqueue $it.id }
+  # No answer yet: approving again asks again (and nothing else).
+  Approve $i3; $out = Run 'ok'
+  Check "two repos, no answer: Needs you again" ((StateOf 'BET' 1) -eq 'Needs you')
+  # The owner names one repo: coded there.
+  OwnerSays $i3 'use b2 for this one'
+  ResetCap; $env:FAKE_PR_URL = 'https://github.com/o/b2/pull/3'
+  Approve $i3; $out = Run 'ok'; Remove-Item Env:\FAKE_PR_URL
+  Check "two repos, comment names b2: coded in o/b2" ((StateOf 'BET' 1) -eq 'In review' -and (FetchRepo) -eq 'o/b2')
+
+  # The owner says split: one Approved sub-item per repo, parent waits.
+  $sp = Api POST "/projects/$($pb.id)/issues/" @{ name = 'Both halves'; description_html = '<p>Fix both.</p>'; state = (StateId 'BET' 'Approved') }
+  OwnerSays $sp 'Split the item per repo.'
+  Enqueue $sp.id; $out = Run 'ok'
+  $kids = @((Proj 'BET').issues | Where-Object { "$($_.parent)" -eq "$($sp.id)" })
+  Check "split: two sub-items, one per repo, Approved, each with its Repo line" ($kids.Count -eq 2 -and @($kids | Where-Object { (StateOf 'BET' $_.sequence_id) -eq 'Approved' }).Count -eq 2 -and @($kids | Where-Object description_html -match 'Repo: o/b1').Count -eq 1 -and @($kids | Where-Object description_html -match 'Repo: o/b2').Count -eq 1)
+  Check "split: parent waits in Agent working with a comment naming them" ((StateOf 'BET' $sp.sequence_id) -eq 'Agent working' -and @((Item 'BET' $sp.sequence_id).comments | Where-Object comment_html -match 'split per repo into BET-\d+, BET-\d+').Count -eq 1)
+  Approve $sp; $out = Run 'ok'
+  Check "split again: no duplicate sub-items" (@((Proj 'BET').issues | Where-Object { "$($_.parent)" -eq "$($sp.id)" }).Count -eq 2)
+  $k1 = @($kids | Where-Object description_html -match 'Repo: o/b1')[0]
+  $k2 = @($kids | Where-Object description_html -match 'Repo: o/b2')[0]
+  ResetCap; $env:FAKE_PR_URL = 'https://github.com/o/b1/pull/4'
+  Enqueue $k1.id; $out = Run 'ok'; Remove-Item Env:\FAKE_PR_URL
+  ResetCap
+  Check "split: a sub-item is coded in its own repo" ((StateOf 'BET' $k1.sequence_id) -eq 'In review' -and (FetchRepo) -eq 'o/b1')
+  $script:splitKids = @($k1, $k2); $script:splitParent = $sp
 
   $i4 = New-ApprovedItem 'ALP' 'Nothing to do' $null
   Enqueue $i4.id
@@ -297,6 +332,21 @@ try {
   Check "merge: item moved to Done" ((StateOf 'ALP' 1) -eq 'Done')
   Check "merge: the item's PR, in the system's repo" (@(Merges)[-1].pr -eq 'https://github.com/o/alpha/pull/7' -and @(Merges)[-1].repo -eq 'o/alpha')
   Check "merge: a comment says so" (@((Item 'ALP' 1).comments | Where-Object comment_html -match 'merged \(squash\)').Count -eq 1)
+
+  # --- a split's parent closes when its last sub-item merges -----------------------
+  $bp = Proj 'BET'; $k1, $k2 = $script:splitKids; $sp = $script:splitParent
+  Api PATCH "/projects/$($bp.id)/issues/$($k1.id)/" @{ state = (StateId 'BET' 'Merge') } | Out-Null; EnqueueMerge $k1.id
+  $out = RunMerge 'ok'
+  Check "split merge: first sub-item Done, PR in its own repo, parent still waits" ((StateOf 'BET' $k1.sequence_id) -eq 'Done' -and @(Merges)[-1].repo -eq 'o/b1' -and (StateOf 'BET' $sp.sequence_id) -eq 'Agent working')
+  Api POST "/projects/$($bp.id)/issues/$($k2.id)/links/" @{ title = 'Pull request'; url = 'https://github.com/o/b2/pull/9' } | Out-Null
+  Api PATCH "/projects/$($bp.id)/issues/$($k2.id)/" @{ state = (StateId 'BET' 'Merge') } | Out-Null; EnqueueMerge $k2.id
+  $out = RunMerge 'ok'
+  Check "split merge: last sub-item Done closes the parent" ((StateOf 'BET' $k2.sequence_id) -eq 'Done' -and (StateOf 'BET' $sp.sequence_id) -eq 'Done' -and @((Item 'BET' $sp.sequence_id).comments | Where-Object comment_html -match 'every per-repo sub-item is Done').Count -eq 1)
+  # A PR outside the system's repos is still refused.
+  $bad = Api POST "/projects/$($bp.id)/issues/" @{ name = 'Wrong repo'; state = (StateId 'BET' 'Merge') }
+  Api POST "/projects/$($bp.id)/issues/$($bad.id)/links/" @{ title = 'Pull request'; url = 'https://github.com/o/other/pull/1' } | Out-Null
+  EnqueueMerge $bad.id; $out = RunMerge 'ok'
+  Check "merge: a PR outside the system's repos goes to Needs you" ((StateOf 'BET' $bad.sequence_id) -eq 'Needs you')
   $n = Note 'Improvements/Do it.md'
   Check "merge: note done with a Loop line" ($n -match '(?m)^status: done$' -and $n -match 'merged ALP-1')
   Check "alert: Merged, linked to the PR" (@(Captures | Where-Object { $q = [uri]::UnescapeDataString($_.query); $q -match 'title=Merged: ALP-1' -and $q -match 'click=https://github.com/o/alpha/pull/7' }).Count -eq 1)
