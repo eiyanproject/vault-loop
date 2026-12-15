@@ -211,6 +211,17 @@ try {
   Check "planner: an order with no valid id -> failed, plan.json kept, one alert" ($jg.status -eq 'failed' -and (Get-Content -Raw $planJson) -eq $before -and
     (Alerts 'Planner failed').Count -eq $fails + 1 -and (StateJson).lastPlanFailDay -eq '2026-12-03')
 
+  # Idle runs: the dispatcher's full scan only every dispatchEveryMinutes (Plane stores a log
+  # row per API request; every 2 minutes it was ~30,000 a day).
+  $s = StateJson; $s.lastDispatchScan = 0; PutState $s
+  $q0 = (Invoke-RestMethod "$($plane.Url)/_count").requests
+  $null = RunWorker $null
+  $q1 = (Invoke-RestMethod "$($plane.Url)/_count").requests
+  $null = RunWorker $null
+  $q2 = (Invoke-RestMethod "$($plane.Url)/_count").requests
+  Check "dispatch: an idle run scans when due and records it" ($q1 - $q0 -gt 0 -and [long](StateJson).lastDispatchScan -gt 0)
+  Check "dispatch: the next idle run within the interval reads nothing from Plane" ($q2 - $q1 -eq 0)
+
   # === The dispatcher (Task 11) ================================================================
   # Two more registry projects: GAM gets a Build plan with an empty Module, DEL a Module but no
   # Build plan (Review Focus 4).
@@ -243,7 +254,13 @@ try {
     $o = @($items | ForEach-Object { @{ id = $_.id; start = $true; reason = "why $($_.name)" } })
     [System.IO.File]::WriteAllText($planJson, (@{ date = '2026-12-05'; order = $o; summary = 'x' } | ConvertTo-Json -Depth 5), $u8)
   }
-  function RunDispatch([string[]]$extra = @()) { Remove-Item Env:\FAKE_PLANDAY -ErrorAction SilentlyContinue; & pwsh @wk @extra 2>&1 | Out-String }
+  # Each RunDispatch is a full dispatch: the scan is made due first (idle runs in between
+  # only retry pending merges; tested above).
+  function RunDispatch([string[]]$extra = @()) {
+    Remove-Item Env:\FAKE_PLANDAY -ErrorAction SilentlyContinue
+    $s = StateJson; $s.lastDispatchScan = 0; PutState $s
+    & pwsh @wk @extra 2>&1 | Out-String
+  }
   function Stopped { @((StateJson).stopped | Where-Object { $_ }) }
 
   # Everything from the planner tests is Done; the NB build continues in a new Module.

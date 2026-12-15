@@ -114,7 +114,8 @@ the roadmap does not cover). Answer the decision items (below). Then move the
 
 ## The chain
 
-The dispatcher (every worker run, no AI) starts a build's **next item**: the first
+The dispatcher (after every worker run, no AI; the full scan of builds and items only
+after a run that handled a job, or every `dispatchEveryMinutes`) starts a build's **next item**: the first
 item in its Modules that is not Done. It starts only when
 
 - the Build plan is Approved or In review, and **no item of the build is in Needs
@@ -285,6 +286,7 @@ by the install):
 | `autoStart` | `error, urgent, core, build` | kinds the dispatcher may start |
 | `planHour` | 6 | local hour from which today's plan is made |
 | `maxCodingPerDay` | 3 | coding starts a day; plans of new systems and dispatcher starts count |
+| `dispatchEveryMinutes` | 10 | how often an idle run does the dispatcher's full scan (builds, items, starts); runs in between only retry pending auto-merges. Plane stores a log row per API request, so this keeps the bot's requests down |
 | `stopPollSeconds` | 60 | how often a running item's state is checked |
 | `autoMergeWaitSeconds` | 7200 | how long an auto-merge waits for running checks |
 | `checkoutsRoot` | the folder holding the vault-loop checkout | where Merge-with-no-PR looks for a system's local checkout (`docs/PHASE4.md`) |
@@ -299,6 +301,7 @@ by the install):
 | `ownerMerges` | ids of pending merges you moved to Merge yourself: they never need the `auto-merge` comment |
 | `conflictFixes` | item id → how often the loop updated its PR from the base (Needs you after 2) |
 | `lastPlanDay` / `lastPlanFailDay` | the day the planner last succeeded / failed |
+| `lastDispatchScan` | when the dispatcher last did its full scan (unix seconds) |
 | `lastDispatch` / `lastDispatchAt` | the item the dispatcher started last, and when (unix seconds) |
 | `lastDispatchAlerted` | the last started item a "Planner waiting" alert was sent for |
 

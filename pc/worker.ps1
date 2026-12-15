@@ -1457,11 +1457,13 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
   $handled = 0
   $codedThisRun = $false
   $mergeTried = @{}
+  $planned = $false
   # The daily planner, before any job is claimed. It is not a coding job: no cap, no
   # $codedThisRun, and a failure never stops the run.
   try {
     if (Test-PlanDayDue (Get-State) (Get-PlanNow)) {
       Log 'plan-day: due'
+      $planned = $true
       $pd = Invoke-PlanDay
       Log "  -> $($pd.status): $($pd.detail)"
       if ($pd.alert) { Send-Alert $pd.alert }
@@ -1553,7 +1555,17 @@ gh pr create --head "$BRANCH" --title "$TITLE" --body-file /job/pr.md > /job/pr-
   if ($handled -eq 0) { Write-Host 'Queue empty.' }
   # The dispatcher (pc\planner.ps1): pending auto-merges, finished builds, the items you
   # stopped, then at most one new start. A failure never fails the run.
-  try { foreach ($a in @(Invoke-Dispatch)) { Send-Alert $a } }
+  # The full scan reads every project's builds and items, so it runs only after a run
+  # that handled a job or planned, or once dispatchEveryMinutes (default 10) have passed;
+  # in between, only the pending auto-merges. Every 2 minutes it was ~30,000 Plane
+  # requests a day, each one a stored log row (2026-12-15).
+  try {
+    $every = if ($cfg.PSObject.Properties.Name -contains 'dispatchEveryMinutes') { [int]$cfg.dispatchEveryMinutes } else { 10 }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $full = ($handled -gt 0) -or $planned -or ($now - [long](Get-State).lastDispatchScan -ge $every * 60)
+    if ($full) { $s = Get-State; $s.lastDispatchScan = $now; Save-State $s }
+    foreach ($a in @(Invoke-Dispatch -PendingOnly:(-not $full))) { Send-Alert $a }
+  }
   catch { Log "  (the dispatcher failed: $($_.Exception.Message))" }
 } finally {
   if ($lock) { $lock.Dispose() }

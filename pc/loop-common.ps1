@@ -145,11 +145,22 @@ function Set-PlaneClient([string]$BaseUrl, [string]$Workspace, [string]$Token) {
   $script:api = "$script:apiRoot/workspaces/$Workspace"
   $script:headers = @{ 'X-Api-Key' = $Token; 'Accept' = 'application/json' }
   $script:planeMe = $null
+  $script:planeReads = @{}
 }
+
+# Get-All remembers each list it read for this many seconds. One run read the same
+# states, labels and issues several times over (Get-Builds, Get-ItemIndex, each item's
+# own lookups), and Plane stores a log row for every API request: ~30,000 a day filled
+# its disk (2026-12-15). Any write through Invoke-Plane forgets everything, so the bot
+# always sees its own changes; the age limit bounds what a long run can miss from others.
+# Comments are never cached: the owner's auto-merge comment is re-checked right before a
+# merge, and that check must see a comment removed a moment ago.
+$script:planeReadSeconds = 60
 
 function Invoke-Plane([string]$method, [string]$path, $body = $null, [int[]]$Allow = @(), [string]$Root = $null) {
   # -Allow: HTTP codes to hand back as @{ HttpAllowed = <code>; Body } instead of throwing (e.g. 409).
   # -Root: the URL $path is under (default: the workspace's API).
+  if ($method -ne 'GET') { $script:planeReads = @{} }
   $base = if ($Root) { $Root } else { $api }
   $p = @{ Method = $method; Uri = "$base$path"; Headers = $headers; SkipHttpErrorCheck = $true
           StatusCodeVariable = 'code'; ResponseHeadersVariable = 'rh' }
@@ -175,6 +186,10 @@ function Invoke-Plane([string]$method, [string]$path, $body = $null, [int[]]$All
 }
 
 function Get-All([string]$path) {
+  if ($null -eq $script:planeReads) { $script:planeReads = @{} }
+  $key = if ($path -match '/comments/$') { $null } else { "$api$path" }
+  $hit = if ($key) { $script:planeReads[$key] }
+  if ($hit -and ([DateTime]::UtcNow - $hit.At).TotalSeconds -lt $script:planeReadSeconds) { return $hit.Items }
   $all = @(); $cursor = $null
   do {
     $q = '?per_page=1000' + ($(if ($cursor) { "&cursor=$cursor" } else { '' }))
@@ -183,6 +198,7 @@ function Get-All([string]$path) {
     $more = ($r.PSObject.Properties.Name -contains 'next_page_results') -and $r.next_page_results
     $cursor = if ($more) { $r.next_cursor } else { $null }
   } while ($cursor)
+  if ($key) { $script:planeReads[$key] = @{ At = [DateTime]::UtcNow; Items = $all } }
   return $all
 }
 

@@ -125,6 +125,18 @@ Text after the table.
     $r0 = (Invoke-RestMethod "$base/_count").requests
     $null = Get-Me; $null = Get-Me
     Check "Get-Me: cached for the run (no second request)" (((Invoke-RestMethod "$base/_count").requests - $r0) -eq 0)
+    $r0 = (Invoke-RestMethod "$base/_count").requests
+    $l1 = @(Get-All '/projects/'); $l2 = @(Get-All '/projects/')
+    Check "Get-All: a repeat read within a minute sends no request" (((Invoke-RestMethod "$base/_count").requests - $r0) -eq 1 -and $l1.Count -eq $l2.Count)
+    $null = Invoke-Plane POST '/projects/' @{ name = 'Cache Buster'; identifier = 'CBX' }
+    $r0 = (Invoke-RestMethod "$base/_count").requests
+    $l3 = @(Get-All '/projects/')
+    Check "Get-All: a write forgets the cache, so the bot sees its own change" (((Invoke-RestMethod "$base/_count").requests - $r0) -eq 1 -and $l3.Count -eq $l1.Count + 1)
+    $script:planeReadSeconds = 0
+    $r0 = (Invoke-RestMethod "$base/_count").requests
+    $null = Get-All '/projects/'
+    Check "Get-All: an expired entry is read again" (((Invoke-RestMethod "$base/_count").requests - $r0) -eq 1)
+    $script:planeReadSeconds = 60
     $np = Invoke-Plane POST '/projects/' @{ name = 'Fresh One'; identifier = 'FRS' }
     $made = @(Initialize-LoopProject $np.id)
     Check "Initialize-LoopProject: first call creates states and labels" ($made.Count -eq 14)

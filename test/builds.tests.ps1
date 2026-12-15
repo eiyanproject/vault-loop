@@ -361,6 +361,9 @@ kept
   Set-PlaneClient $plane.Url 'ws' $planeToken
   $hdr = @{ 'X-Api-Key' = $planeToken }
   function Api5([string]$method, [string]$path, $body = $null) {
+    # The owner's change in Plane: the in-process functions must read it at once, so forget
+    # Get-All's cache (a real run accepts up to planeReadSeconds of not seeing it).
+    $script:planeReads = @{}
     $p = @{ Method = $method; Uri = "$($plane.Url)/api/v1/workspaces/ws$path"; Headers = $hdr }
     if ($body) { $p.Body = ($body | ConvertTo-Json -Depth 5); $p.ContentType = 'application/json' }
     Invoke-RestMethod @p

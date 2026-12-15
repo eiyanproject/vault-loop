@@ -409,7 +409,9 @@ function Get-DispatchWait($ix) {
 # The four steps; each is wrapped, so one failure doesn't stop the others. Returns the alerts.
 # Plane is read once for the builds (completing them and the chain) and, only when the cheap
 # checks allow a start, once for the item index.
-function Invoke-Dispatch() {
+function Invoke-Dispatch([switch]$PendingOnly) {
+  # -PendingOnly: step 1 alone. Steps 2-4 read every project's builds and items, so the
+  # worker runs them only every dispatchEveryMinutes or after a run that did something.
   $alerts = @()
   # 1. auto-merges whose checks were still running (Invoke-Merge times them out and clears them)
   try {
@@ -423,6 +425,7 @@ function Invoke-Dispatch() {
       } catch { Log "  (pending merge $id failed: $($_.Exception.Message))" }
     }
   } catch { Log "  (dispatch: pending merges failed: $($_.Exception.Message))" }
+  if ($PendingOnly) { return $alerts }
   # 2. builds whose items and Gate are all Done (the builds are read once and reused in 4)
   $builds = @()
   try { $builds = @(Get-Builds -NoAutoMerge); foreach ($a in @(Complete-Builds $builds)) { $alerts += , $a } }
