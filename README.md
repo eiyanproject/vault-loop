@@ -47,6 +47,7 @@ docs/PHASE3.md                 Phase 3: the PC worker and triage (no AI yet)
 docs/PHASE4.md                 Phase 4: Approved items become PRs (Claude Code in containers), Merge merges them
 docs/PHASE5.md                 Phase 5: new systems with their own roadmap, the daily planner, stopping, rollout
 agent/Dockerfile               the vault-loop-agent image: Claude Code, git, gh, PowerShell, pinned
+docs/UPDATES.md                what patches what: OS security updates, pins, Dependabot
 docs/N8N.md                    n8n: the two ways to install, web interface vs .env, workflows in git
 docs/PLANE.md                  Plane (community script): one workspace, a project per system, webhooks to n8n
 test/run-scripts.sh            script tests, Docker only
