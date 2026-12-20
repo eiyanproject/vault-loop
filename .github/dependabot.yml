@@ -1,0 +1,12 @@
+# Dependabot opens PRs for the base image in agent/Dockerfile. The cooldown keeps
+# CLAUDE.md's rule: nothing newer than two weeks is proposed. The ARG-pinned
+# downloads (Claude Code, gh, PowerShell) and N8N_VERSION_PIN are bumped by hand
+# (docs/UPDATES.md).
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /agent
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 14

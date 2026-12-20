@@ -25,6 +25,21 @@ die()  { printf '\033[1;31m fail\033[0m %s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || die "run as root"
 [[ "$PORT" =~ ^[0-9]+$ ]] || die "N8N_PORT must be a number"
 
+# --- 0. OS security updates --------------------------------------------------
+# Debian's own security origin only (the package default), no automatic reboot.
+# Docker and n8n are not touched: n8n moves with N8N_VERSION_PIN, Docker with a
+# deliberate re-run of this script.
+if ! dpkg -s unattended-upgrades >/dev/null 2>&1; then
+  say "Installing unattended-upgrades (Debian security updates)..."
+  apt-get update -qq
+  apt-get install -y -qq unattended-upgrades
+fi
+cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF2'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF2
+systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || warn "could not enable the apt timers; check systemctl list-timers apt-daily-upgrade.timer"
+
 # --- 1. Docker ---------------------------------------------------------------
 if ! command -v docker >/dev/null 2>&1; then
   say "Installing Docker from the official repository..."
